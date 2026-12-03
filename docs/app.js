@@ -2424,6 +2424,17 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
     const fd = image.fileDirectory || {};
     const nodata = fd.GDAL_NODATA !== undefined ? Number(fd.GDAL_NODATA) : null;
     const scaleArea = (width * height) / (readW * readH);
+    const colorMap = new Map();
+    if (fd.ColorMap && fd.ColorMap.length >= 6) {
+      const nCols = Math.floor(fd.ColorMap.length / 3);
+      for (let i = 0; i < Math.min(255, nCols); i++) {
+        const r = fd.ColorMap[i] >> 8;
+        const g = fd.ColorMap[i + nCols] >> 8;
+        const b = fd.ColorMap[i + 2 * nCols] >> 8;
+        if (r !== 0 || g !== 0 || b !== 0) colorMap.set(i, [r, g, b]);
+      }
+    }
+    const gsdX = meta.gsdX || (meta.pixelAreaM2 ? Math.sqrt(meta.pixelAreaM2) : null);
     return {
       fileName: file.name,
       band: rasters[0],
@@ -2433,13 +2444,16 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
       readH,
       scaleArea,
       nodata: Number.isFinite(nodata) ? nodata : null,
+      colorMap,
       ...meta,
+      gsdX,
     };
   }
 
   function loadedStudioAsToolRaster() {
     if (!state.rasters || !state.rasters.length) return null;
     const scaleArea = (state.width * state.height) / (state.readW * state.readH);
+    const colorMap = new Map((state.classes || []).map((c) => [Number(c.id), c.rgb]));
     return {
       fileName: state.fileName || "loaded_raster.tif",
       band: state.rasters[0],
@@ -2449,6 +2463,7 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
       readH: state.readH,
       scaleArea,
       nodata: state.nodata ?? null,
+      colorMap,
       epsg: state.epsg,
       crsLabel: state.crsLabel,
       isProjected: state.isProjected,
@@ -2456,72 +2471,593 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
       boundsNative: state.boundsNative,
       boundsWgs84: state.boundsWgs84,
       pixelAreaM2: state.pixelAreaM2,
+      gsdX: state.gsdX || (state.pixelAreaM2 ? Math.sqrt(state.pixelAreaM2) : null),
     };
   }
 
-  function drawDiffCanvas(changeArr, rw, rh, titleText) {
-    const cv = $("diffCanvas");
-    if (!cv) return;
-    const ctx = cv.getContext("2d");
-    const cw = cv.width;
-    const ch = cv.height;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, cw, ch);
+  const DIFF_TRANSITION_PALETTE = [
+    [220, 38, 38],
+    [245, 158, 11],
+    [2, 132, 199],
+    [124, 58, 237],
+    [5, 150, 105],
+    [219, 39, 119],
+  ];
+  const DIFF_OTHER_RGB = [71, 85, 105];
 
-    const padX = 36;
-    const padTop = 44;
-    const padBot = 46;
-    const availW = cw - padX * 2;
-    const availH = ch - padTop - padBot;
-    const s = Math.min(availW / rw, availH / rh);
-    const drawW = Math.max(1, Math.round(rw * s));
-    const drawH = Math.max(1, Math.round(rh * s));
-    const ox = Math.round((cw - drawW) / 2);
-    const oy = Math.round(padTop + (availH - drawH) / 2);
+  function roundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
 
+  function rasterToOffscreenCanvas(rw, rh, pixelRgbFn) {
     const off = document.createElement("canvas");
     off.width = rw;
     off.height = rh;
     const octx = off.getContext("2d");
     const imgData = octx.createImageData(rw, rh);
     const px = imgData.data;
-    for (let i = 0; i < changeArr.length; i++) {
-      const v = changeArr[i];
+    const len = rw * rh;
+    for (let i = 0; i < len; i++) {
       const p = i * 4;
-      if (v === 0) {
-        px[p] = 215; px[p + 1] = 222; px[p + 2] = 230; px[p + 3] = 255;
-      } else if (v === 1) {
-        px[p] = 220; px[p + 1] = 38; px[p + 2] = 38; px[p + 3] = 255;
+      const rgb = pixelRgbFn(i);
+      if (rgb) {
+        px[p] = rgb[0];
+        px[p + 1] = rgb[1];
+        px[p + 2] = rgb[2];
+        px[p + 3] = 255;
       } else {
-        px[p] = 248; px[p + 1] = 250; px[p + 2] = 252; px[p + 3] = 255;
+        px[p] = 248;
+        px[p + 1] = 250;
+        px[p + 2] = 252;
+        px[p + 3] = 0;
       }
     }
     octx.putImageData(imgData, 0, 0);
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(off, ox, oy, drawW, drawH);
-    ctx.strokeStyle = "#1e293b";
-    ctx.lineWidth = 1.2;
-    ctx.strokeRect(ox, oy, drawW, drawH);
+    return off;
+  }
+
+  function drawDiffScaleBar(ctx, px0, pyBase, boxW, totalWidthM) {
+    if (!totalWidthM || totalWidthM <= 0) return;
+    const targetM = totalWidthM * 0.42;
+    const steps = [50000, 40000, 20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50];
+    const totalBarM = steps.find((s) => s <= targetM) || Math.max(50, Math.round(targetM / 50) * 50);
+    const barPx = Math.min(boxW * 0.62, Math.max(64, (totalBarM / totalWidthM) * boxW));
+    const useKm = totalBarM >= 1000;
+    const factor = useKm ? 1000 : 1;
+    const unit = useKm ? "km" : "m";
+
+    const padX = 8;
+    const padTop = 18;
+    const padBot = 7;
+    const barH = 7;
+    const halfH = barH / 2;
+    const labelStr = `${Number((totalBarM / factor).toFixed(1)).toString()} ${unit}`;
+    ctx.save();
+    ctx.font = "bold 10px sans-serif";
+    const unitW = ctx.measureText(unit).width;
+    const boxPillW = barPx + padX * 2 + unitW + 8;
+    const boxPillH = padTop + barH + padBot;
+    roundRectPath(ctx, px0 - padX, pyBase - barH - padTop, boxPillW, boxPillH, 5);
+    ctx.fillStyle = "rgba(255,255,255,0.90)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(148,163,184,0.65)";
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+
+    const divs = [0, 0.125, 0.25, 0.5, 0.75, 1.0];
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 0.9;
+    for (let i = 0; i < divs.length - 1; i++) {
+      const sx = px0 + divs[i] * barPx;
+      const sw = (divs[i + 1] - divs[i]) * barPx;
+      const isDark = i % 2 === 0;
+      ctx.fillStyle = isDark ? "#0f172a" : "#ffffff";
+      ctx.fillRect(sx, pyBase - barH, sw, halfH);
+      ctx.strokeRect(sx, pyBase - barH, sw, halfH);
+      ctx.fillStyle = isDark ? "#ffffff" : "#0f172a";
+      ctx.fillRect(sx, pyBase - halfH, sw, halfH);
+      ctx.strokeRect(sx, pyBase - halfH, sw, halfH);
+    }
 
     ctx.fillStyle = "#0f172a";
-    ctx.font = "bold 16px sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText(titleText, cw / 2, 26);
-
-    ctx.font = "13px sans-serif";
+    ctx.textBaseline = "bottom";
+    const ticks = [
+      [0, Number(((0.25 * totalBarM) / factor).toFixed(1)).toString()],
+      [0.25, "0"],
+      [0.5, Number(((0.25 * totalBarM) / factor).toFixed(1)).toString()],
+      [0.75, Number(((0.5 * totalBarM) / factor).toFixed(1)).toString()],
+      [1.0, Number(((0.75 * totalBarM) / factor).toFixed(1)).toString()],
+    ];
+    ticks.forEach(([f, txt]) => {
+      const tx = px0 + f * barPx;
+      ctx.beginPath();
+      ctx.moveTo(tx, pyBase - barH - 2.5);
+      ctx.lineTo(tx, pyBase - barH);
+      ctx.stroke();
+      ctx.fillText(txt, tx, pyBase - barH - 4);
+    });
     ctx.textAlign = "left";
-    const legY = ch - 18;
-    ctx.fillStyle = "#d7dee6";
-    ctx.fillRect(cw / 2 - 190, legY - 11, 14, 14);
-    ctx.strokeRect(cw / 2 - 190, legY - 11, 14, 14);
-    ctx.fillStyle = "#0f172a";
-    ctx.fillText("No Change / Persistence", cw / 2 - 170, legY);
+    ctx.textBaseline = "middle";
+    ctx.fillText(unit || labelStr, px0 + barPx + 6, pyBase - halfH);
+    ctx.restore();
+  }
 
-    ctx.fillStyle = "#dc2626";
-    ctx.fillRect(cw / 2 + 20, legY - 11, 14, 14);
-    ctx.strokeRect(cw / 2 + 20, legY - 11, 14, 14);
+  function drawDiffNorthArrow(ctx, cx, cy, r) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r + 9, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255,255,255,0.90)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(148,163,184,0.65)";
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+
+    ctx.translate(cx, cy + 2);
+    ctx.strokeStyle = "#0f172a";
     ctx.fillStyle = "#0f172a";
-    ctx.fillText("Changed Class", cw / 2 + 40, legY);
+    ctx.font = "bold 10px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("N", 0, -r - 4);
+
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 0.72);
+    ctx.lineTo(0, r * 0.72);
+    ctx.lineTo(-r * 0.42, r * 0.92);
+    ctx.closePath();
+    ctx.fillStyle = "#0f172a";
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 0.72);
+    ctx.lineTo(r * 0.42, r * 0.92);
+    ctx.lineTo(0, r * 0.72);
+    ctx.closePath();
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawDiffCanvas(payload) {
+    const cv = $("diffCanvas");
+    if (!cv) return;
+    const {
+      beforeVals,
+      afterVals,
+      changeArr,
+      rw,
+      rh,
+      beforeData,
+      afterData,
+      transitions,
+      classNet,
+      labelOf,
+      classColors,
+      topTransitions,
+      transColorByPair,
+      summary,
+    } = payload;
+
+    const cw = 1500;
+    const ch = 980;
+    cv.width = cw;
+    cv.height = ch;
+    const ctx = cv.getContext("2d");
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, cw, ch);
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(0.75, 0.75, cw - 1.5, ch - 1.5);
+
+    // Header band
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillRect(2, 2, cw - 4, 82);
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(2, 84);
+    ctx.lineTo(cw - 2, 84);
+    ctx.stroke();
+
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "bold 22px 'Space Grotesk', sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    const beforeShort = beforeData.fileName.replace(/\.tiff?$/i, "");
+    const afterShort = afterData.fileName.replace(/\.tiff?$/i, "");
+    ctx.fillText(`LULC Change Detection: ${beforeShort}  →  ${afterShort}`, 32, 18);
+
+    const gsdTxt = beforeData.gsdX ? `${beforeData.gsdX.toFixed(beforeData.gsdX >= 10 ? 0 : 1)} m/px` : "Unprojected px";
+    const areaTxt =
+      summary.valid_area_ha !== null
+        ? `Valid Overlap: ${summary.valid_area_ha.toLocaleString(undefined, { maximumFractionDigits: 1 })} ha (${summary.valid_overlap_pixels.toLocaleString()} px)`
+        : `Valid Overlap: ${summary.valid_overlap_pixels.toLocaleString()} px`;
+    ctx.fillStyle = "#475569";
+    ctx.font = "13px Inter, sans-serif";
+    ctx.fillText(`${beforeData.crsLabel || "Local Grid"}  ·  ${gsdTxt}  ·  ${areaTxt}`, 32, 50);
+
+    // KPI Pill top-right
+    const pillTxt =
+      summary.changed_area_ha !== null
+        ? `Changed: ${summary.change_percent.toFixed(2)}%  ·  ${summary.changed_area_ha.toLocaleString(undefined, { maximumFractionDigits: 1 })} ha`
+        : `Changed: ${summary.change_percent.toFixed(2)}%  ·  ${summary.changed_pixels.toLocaleString()} px`;
+    ctx.font = "bold 13.5px Inter, sans-serif";
+    const pillW = Math.max(250, ctx.measureText(pillTxt).width + 32);
+    roundRectPath(ctx, cw - pillW - 32, 24, pillW, 36, 18);
+    ctx.fillStyle = "#fef2f2";
+    ctx.fill();
+    ctx.strokeStyle = "#fca5a5";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = "#b91c1c";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(pillTxt, cw - pillW / 2 - 32, 42);
+
+    // Offscreen rasters for A (Before), B (After), C (Color-coded Transitions on faded t1 backdrop)
+    const offA = rasterToOffscreenCanvas(rw, rh, (i) => (beforeVals[i] >= 0 ? classColors.get(beforeVals[i]) : null));
+    const offB = rasterToOffscreenCanvas(rw, rh, (i) => (afterVals[i] >= 0 ? classColors.get(afterVals[i]) : null));
+    const offC = rasterToOffscreenCanvas(rw, rh, (i) => {
+      const chFlag = changeArr[i];
+      if (chFlag === 255) return null;
+      if (chFlag === 0) {
+        const base = classColors.get(beforeVals[i]) || [215, 222, 230];
+        return [
+          Math.round(base[0] * 0.22 + 241 * 0.78),
+          Math.round(base[1] * 0.22 + 245 * 0.78),
+          Math.round(base[2] * 0.22 + 249 * 0.78),
+        ];
+      }
+      const key = `${beforeVals[i]}|${afterVals[i]}`;
+      return transColorByPair.get(key) || DIFF_OTHER_RGB;
+    });
+
+    // Top row: 3 equal panels
+    const gridLeft = 86;
+    const gridRight = cw - 34;
+    const gapX = 28;
+    const panelW = Math.floor((gridRight - gridLeft - gapX * 2) / 3);
+    const panelTop = 122;
+    const panelH = 428;
+
+    const panelSpecs = [
+      { title: "A · Before (t1)", sub: beforeShort, off: offA, isChange: false, showYAxis: true },
+      { title: "B · After (t2)", sub: afterShort, off: offB, isChange: false, showYAxis: false },
+      { title: "C · Transitions & Change", sub: `${summary.change_percent.toFixed(1)}% Changed`, off: offC, isChange: true, showYAxis: false },
+    ];
+
+    const imgAspect = rw / Math.max(1, rh);
+    let drawW = panelW - 20;
+    let drawH = drawW / imgAspect;
+    if (drawH > panelH - 20) {
+      drawH = panelH - 20;
+      drawW = drawH * imgAspect;
+    }
+
+    const bounds = beforeData.boundsNative;
+    const isDeg = Boolean(beforeData.isGeographic);
+    const isPx = !beforeData.isProjected && !beforeData.isGeographic;
+
+    panelSpecs.forEach((spec, idx) => {
+      const px = gridLeft + idx * (panelW + gapX);
+      const py = panelTop;
+
+      // Panel title
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "bold 15px 'Space Grotesk', sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(spec.title, px, py - 6);
+      ctx.fillStyle = "#64748b";
+      ctx.font = "12px Inter, sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillText(spec.sub.slice(0, 26), px + panelW, py - 6);
+
+      // Panel background + neatline
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(px, py, panelW, panelH);
+
+      const ix = px + (panelW - drawW) / 2;
+      const iy = py + (panelH - drawH) / 2;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(px, py, panelW, panelH);
+      ctx.clip();
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(spec.off, ix, iy, drawW, drawH);
+
+      // Subtle dashed coordinate gridlines
+      ctx.strokeStyle = "rgba(100,116,139,0.22)";
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 0.9;
+      for (let g = 1; g <= 3; g++) {
+        const gx = px + (panelW * g) / 4;
+        const gy = py + (panelH * g) / 4;
+        ctx.beginPath();
+        ctx.moveTo(gx, py);
+        ctx.lineTo(gx, py + panelH);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(px, gy);
+        ctx.lineTo(px + panelW, gy);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      if (spec.isChange) {
+        drawDiffNorthArrow(ctx, px + panelW - 26, py + 32, 13);
+        if (beforeData.gsdX) {
+          drawDiffScaleBar(ctx, px + 18, py + panelH - 16, drawW, beforeData.width * beforeData.gsdX);
+        }
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 1.25;
+      ctx.strokeRect(px, py, panelW, panelH);
+
+      // Coordinate axis ticks
+      if (bounds) {
+        const [bx0, by0, bx1, by1] = bounds;
+        ctx.fillStyle = "#334155";
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 1;
+        ctx.font = "10.5px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let t = 0; t <= 2; t++) {
+          const frac = (t + 0.5) / 3;
+          const tx = px + panelW * frac;
+          const vx = bx0 + (bx1 - bx0) * frac;
+          const lblX = isDeg ? `${vx.toFixed(2)}°` : Math.round(vx).toLocaleString();
+          ctx.beginPath();
+          ctx.moveTo(tx, py + panelH);
+          ctx.lineTo(tx, py + panelH + 4);
+          ctx.stroke();
+          ctx.fillText(lblX, tx, py + panelH + 6);
+        }
+        ctx.fillStyle = "#64748b";
+        ctx.font = "11px Inter, sans-serif";
+        ctx.fillText(isDeg ? "Longitude (°)" : isPx ? "Column (px)" : "Easting (m)", px + panelW / 2, py + panelH + 22);
+
+        if (spec.showYAxis) {
+          ctx.fillStyle = "#334155";
+          ctx.font = "10.5px monospace";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          for (let t = 0; t <= 3; t++) {
+            const frac = (t + 0.5) / 4;
+            const ty = py + panelH * frac;
+            const vy = by1 - (by1 - by0) * frac;
+            const lblY = isDeg ? `${vy.toFixed(2)}°` : Math.round(vy).toLocaleString();
+            ctx.beginPath();
+            ctx.moveTo(px - 4, ty);
+            ctx.lineTo(px, ty);
+            ctx.stroke();
+            ctx.fillText(lblY, px - 7, ty);
+          }
+          ctx.save();
+          ctx.translate(22, py + panelH / 2);
+          ctx.rotate(-Math.PI / 2);
+          ctx.fillStyle = "#64748b";
+          ctx.font = "11.5px Inter, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(isDeg ? "Latitude (°)" : isPx ? "Row (px)" : "Northing (m)", 0, 0);
+          ctx.restore();
+        }
+      }
+    });
+
+    // Bottom section: Legend card (left) + Net Gain/Loss diverging bar chart (right)
+    const botTop = 602;
+    const botH = 336;
+    const leftCardW = 670;
+    const rightCardX = 32 + leftCardW + 24;
+    const rightCardW = cw - 32 - rightCardX;
+
+    // Left Card: Legend
+    roundRectPath(ctx, 32, botTop, leftCardW, botH, 10);
+    ctx.fillStyle = "#f8fafc";
+    ctx.fill();
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "bold 14.5px 'Space Grotesk', sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("Land Cover Classes & Major Transitions", 50, botTop + 16);
+
+    // Sub-column 1: LULC Classes
+    const col1X = 50;
+    const col2X = 278;
+    ctx.fillStyle = "#475569";
+    ctx.font = "bold 11.5px Inter, sans-serif";
+    ctx.fillText("LULC CLASSES (PANELS A & B)", col1X, botTop + 46);
+
+    const sortedCids = Array.from(classColors.keys()).sort((a, b) => a - b).slice(0, 9);
+    sortedCids.forEach((cid, i) => {
+      const ry = botTop + 72 + i * 27;
+      const rgb = classColors.get(cid);
+      ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+      ctx.fillRect(col1X, ry, 16, 16);
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(col1X, ry, 16, 16);
+      ctx.fillStyle = "#1e293b";
+      ctx.font = "12.5px Inter, sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`${cid}: ${labelOf(cid)}`.slice(0, 24), col1X + 24, ry + 8);
+    });
+
+    // Sub-column 2: Transitions
+    ctx.fillStyle = "#475569";
+    ctx.font = "bold 11.5px Inter, sans-serif";
+    ctx.textBaseline = "top";
+    ctx.fillText("SPATIAL TRANSITIONS (PANEL C)", col2X, botTop + 46);
+
+    const legendRows = topTransitions.map((t) => ({
+      rgb: transColorByPair.get(`${t.from_class_id}|${t.to_class_id}`) || DIFF_OTHER_RGB,
+      text: `${t.from_class_name} → ${t.to_class_name}`,
+      stat:
+        t.area_ha !== null
+          ? `${t.percent.toFixed(1)}% (${t.area_ha.toLocaleString(undefined, { maximumFractionDigits: 1 })} ha)`
+          : `${t.percent.toFixed(1)}% (${t.pixels.toLocaleString()} px)`,
+    }));
+    const changedTotalPairs = transitions.filter((t) => t.changed).length;
+    if (changedTotalPairs > topTransitions.length) {
+      const rest = transitions.filter((t) => t.changed).slice(topTransitions.length);
+      const restPct = rest.reduce((s, r) => s + r.percent, 0);
+      const restHa = rest.reduce((s, r) => s + (r.area_ha || 0), 0);
+      legendRows.push({
+        rgb: DIFF_OTHER_RGB,
+        text: "Other transitions",
+        stat: summary.valid_area_ha !== null ? `${restPct.toFixed(1)}% (${restHa.toFixed(1)} ha)` : `${restPct.toFixed(1)}%`,
+      });
+    }
+    legendRows.push({
+      rgb: [215, 222, 230],
+      text: "No Change / Persistence",
+      stat:
+        summary.valid_area_ha !== null
+          ? `${summary.persistence_percent.toFixed(1)}% (${(summary.valid_area_ha - (summary.changed_area_ha || 0)).toLocaleString(undefined, { maximumFractionDigits: 1 })} ha)`
+          : `${summary.persistence_percent.toFixed(1)}%`,
+    });
+
+    legendRows.slice(0, 8).forEach((row, i) => {
+      const ry = botTop + 72 + i * 31;
+      ctx.fillStyle = `rgb(${row.rgb[0]},${row.rgb[1]},${row.rgb[2]})`;
+      ctx.fillRect(col2X, ry + 2, 16, 16);
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(col2X, ry + 2, 16, 16);
+
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "600 12px Inter, sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.fillText(row.text.slice(0, 32), col2X + 24, ry + 10);
+
+      ctx.fillStyle = "#475569";
+      ctx.font = "11.5px monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(row.stat, 32 + leftCardW - 18, ry + 10);
+      ctx.textAlign = "left";
+    });
+
+    // Right Card: Net Area Change Diverging Bar Chart
+    roundRectPath(ctx, rightCardX, botTop, rightCardW, botH, 10);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const useHaBar = classNet.some((n) => n.net_ha !== null);
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "bold 14.5px 'Space Grotesk', sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(`Net Class Change (${useHaBar ? "Hectares" : "Pixels"} · Gain vs. Loss)`, rightCardX + 18, botTop + 16);
+
+    const chartRows = classNet.slice(0, 8);
+    const vals = chartRows.map((n) => (useHaBar ? n.net_ha || 0 : n.net_px || 0));
+    const maxAbs = Math.max(1, ...vals.map((v) => Math.abs(v)));
+    const labelColW = 140;
+    const valPad = 78;
+    const plotX = rightCardX + 18 + labelColW;
+    const plotW = rightCardW - 36 - labelColW - valPad;
+    const zeroX = plotX + plotW * 0.5;
+    const plotTop = botTop + 54;
+    const plotH = botH - 86;
+
+    // Gridlines at -100%, -50%, 0, +50%, +100%
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1;
+    [-1, -0.5, 0.5, 1].forEach((f) => {
+      const gx = zeroX + f * (plotW * 0.45);
+      ctx.beginPath();
+      ctx.moveTo(gx, plotTop);
+      ctx.lineTo(gx, plotTop + plotH);
+      ctx.stroke();
+      ctx.fillStyle = "#64748b";
+      ctx.font = "10.5px monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      const tickV = f * maxAbs;
+      ctx.fillText(useHaBar ? `${tickV >= 0 ? "+" : ""}${Math.round(tickV)}` : `${Math.round(tickV)}`, gx, plotTop + plotH + 6);
+    });
+
+    // Zero baseline
+    ctx.strokeStyle = "#334155";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(zeroX, plotTop - 4);
+    ctx.lineTo(zeroX, plotTop + plotH + 4);
+    ctx.stroke();
+    ctx.fillStyle = "#334155";
+    ctx.font = "bold 10.5px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText("0", zeroX, plotTop + plotH + 6);
+
+    const rowSlot = chartRows.length ? Math.min(40, plotH / chartRows.length) : 32;
+    const barThick = Math.min(20, rowSlot * 0.58);
+    chartRows.forEach((n, i) => {
+      const val = vals[i];
+      const cy = plotTop + (i + 0.5) * rowSlot;
+      const cc = classColors.get(n.class_id) || [100, 116, 139];
+
+      ctx.fillStyle = `rgb(${cc[0]},${cc[1]},${cc[2]})`;
+      ctx.fillRect(rightCardX + 18, cy - 6, 12, 12);
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 0.7;
+      ctx.strokeRect(rightCardX + 18, cy - 6, 12, 12);
+
+      ctx.fillStyle = "#1e293b";
+      ctx.font = "12px Inter, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`${n.class_id}: ${n.class_name}`.slice(0, 17), rightCardX + 36, cy);
+
+      const barLen = (Math.abs(val) / maxAbs) * (plotW * 0.45);
+      const bx = val >= 0 ? zeroX : zeroX - barLen;
+      ctx.fillStyle = val >= 0 ? "#16a34a" : "#dc2626";
+      ctx.fillRect(bx, cy - barThick / 2, Math.max(val === 0 ? 1.5 : 2, barLen), barThick);
+
+      const valLabel = useHaBar
+        ? `${val >= 0 ? "+" : ""}${val.toLocaleString(undefined, { maximumFractionDigits: 1 })} ha`
+        : `${val >= 0 ? "+" : ""}${val.toLocaleString()} px`;
+      ctx.fillStyle = val > 0 ? "#15803d" : val < 0 ? "#b91c1c" : "#64748b";
+      ctx.font = "bold 11.5px monospace";
+      ctx.textAlign = val >= 0 ? "left" : "right";
+      ctx.fillText(valLabel, val >= 0 ? zeroX + barLen + 6 : zeroX - barLen - 6, cy);
+    });
+
+    // Footer
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11.5px Inter, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+    ctx.fillText("LULCkit Browser Studio · 100% Client-Side GeoTIFF Change Detection", 32, ch - 12);
+    ctx.textAlign = "right";
+    ctx.fillText(`${beforeData.width.toLocaleString()} × ${beforeData.height.toLocaleString()} px · Nearest-Neighbor Grid Alignment`, cw - 32, ch - 12);
   }
 
   async function runBrowserDiff() {
@@ -2587,6 +3123,9 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
 
       const changeArr = new Uint8Array(rw * rh);
       changeArr.fill(255);
+      const beforeVals = new Int16Array(rw * rh).fill(-1);
+      const afterVals = new Int16Array(rw * rh).fill(-1);
+      const seenClassIds = new Set();
       const transCounts = new Map();
       let validSample = 0;
       let changedSample = 0;
@@ -2596,7 +3135,11 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
         for (let c = 0; c < rw; c++) {
           const i = r * rw + c;
           const bv = Math.round(Number(bBand[i]));
-          if (!Number.isFinite(bv) || bv === 255 || (bNd !== null && bv === bNd)) continue;
+          const bOk = Number.isFinite(bv) && bv >= 0 && bv !== 255 && (bNd === null || bv !== bNd);
+          if (bOk) {
+            beforeVals[i] = bv;
+            seenClassIds.add(bv);
+          }
 
           let av;
           if (sameBounds) {
@@ -2610,7 +3153,12 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
             const ar = Math.min(afterData.readH - 1, Math.max(0, Math.floor(((aMaxY - yA) / aDy) * afterData.readH)));
             av = Math.round(Number(aBand[ar * afterData.readW + ac]));
           }
-          if (!Number.isFinite(av) || av === 255 || (aNd !== null && av === aNd)) continue;
+          const aOk = Number.isFinite(av) && av >= 0 && av !== 255 && (aNd === null || av !== aNd);
+          if (aOk) {
+            afterVals[i] = av;
+            seenClassIds.add(av);
+          }
+          if (!bOk || !aOk) continue;
 
           validSample++;
           const isChg = bv !== av;
@@ -2675,6 +3223,23 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
           net_px: Math.round((n.after - n.before) * scalePx),
         }));
 
+      const pal = PALETTES[$("paletteSelect")?.value || "arcgis-crop"] || PALETTES["arcgis-crop"];
+      const studioColors = new Map((state.classes || []).map((c) => [Number(c.id), c.rgb]));
+      const classColors = new Map();
+      Array.from(seenClassIds)
+        .sort((a, b) => a - b)
+        .forEach((cid, idx) => {
+          const cm = beforeData.colorMap?.get(cid) || afterData.colorMap?.get(cid) || studioColors.get(cid);
+          const isUninitialized = !cm || (cm[0] === 0 && cm[1] === 0 && cm[2] === 0);
+          classColors.set(cid, isUninitialized ? [...pal[idx % pal.length]] : cm);
+        });
+
+      const topTransitions = transitions.filter((t) => t.changed).slice(0, 6);
+      const transColorByPair = new Map();
+      topTransitions.forEach((t, idx) => {
+        transColorByPair.set(`${t.from_class_id}|${t.to_class_id}`, DIFF_TRANSITION_PALETTE[idx % DIFF_TRANSITION_PALETTE.length]);
+      });
+
       toolState.diffReport = {
         before_file: beforeData.fileName,
         after_file: afterData.fileName,
@@ -2700,7 +3265,22 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
       `;
 
       $("diffCanvasWrap").classList.remove("hidden");
-      drawDiffCanvas(changeArr, rw, rh, `LULC Change: ${beforeData.fileName} -> ${afterData.fileName}`);
+      drawDiffCanvas({
+        beforeVals,
+        afterVals,
+        changeArr,
+        rw,
+        rh,
+        beforeData,
+        afterData,
+        transitions,
+        classNet,
+        labelOf,
+        classColors,
+        topTransitions,
+        transColorByPair,
+        summary: toolState.diffReport.summary,
+      });
 
       $("diffMatrixWrap").innerHTML = `
         <table class="data-table">

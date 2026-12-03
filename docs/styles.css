@@ -2115,7 +2115,7 @@ pre.code-block {
   display: block;
   width: 100%;
   height: auto;
-  max-height: 540px;
+  max-height: none;
   object-fit: contain;
 }
 
