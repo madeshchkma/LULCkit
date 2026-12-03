@@ -41,7 +41,9 @@ from lulckit.cli import (  # noqa: E402
     _parse_class_colors,
     _parse_class_labels,
 )
+from lulckit.diff import compute_lulc_diff  # noqa: E402
 from lulckit.inspect import inspect_tiff  # noqa: E402
+from lulckit.zonal import compute_zonal_stats  # noqa: E402
 
 
 _TEMP_PREFIX = "lulckit_"
@@ -390,6 +392,169 @@ def _gradio_run_bands(
     )
 
 
+def run_diff_space(
+    before_input: Any,
+    after_input: Any,
+    *,
+    class_labels: str = "",
+    title: str = "",
+    page_size: str = "a4",
+    orientation: str = "auto",
+    export_html: bool = True,
+) -> tuple[str | None, str | None, str | None, str | None, str | None, list[list[Any]], str, dict[str, Any]]:
+    """Run multi-temporal LULC change detection in an isolated temporary folder."""
+    before_p = _normalize_file_path(before_input)
+    after_p = _normalize_file_path(after_input)
+    work_dir = _create_request_workdir("diff")
+
+    try:
+        labels_map = _parse_class_labels(class_labels.strip() or None)
+        report = compute_lulc_diff(
+            before_p,
+            after_p,
+            work_dir,
+            class_labels=labels_map,
+            title=title.strip() or None,
+            page_size=page_size,
+            orientation=orientation,
+            dpi=200,
+            preview=True,
+            html=bool(export_html),
+        )
+    except Exception:
+        _remove_workdir(work_dir)
+        raise
+
+    out_files = report.get("output_files", {})
+    sm = report["summary"]
+    ha_part = (
+        f" · **Changed Area:** `{sm['changed_area_ha']:,.2f} / {sm['valid_area_ha']:,.2f} ha`"
+        if sm.get("valid_area_ha") is not None
+        else ""
+    )
+    summary_md = (
+        f"**Overlap:** `{sm['valid_overlap_pixels']:,} px` · "
+        f"**Changed:** `{sm['changed_pixels']:,} px ({sm['change_percent']:.2f}%)` · "
+        f"**Persistence:** `{sm['persistence_percent']:.2f}%`{ha_part}"
+        + (" *(auto-aligned After grid to Before)*" if report.get("aligned_after") else "")
+    )
+    rows = [
+        [
+            r["from_class_id"],
+            r["from_class_name"],
+            r["to_class_id"],
+            r["to_class_name"],
+            "Yes" if r["changed"] else "No",
+            r["pixels"],
+            r["percent"],
+            r["area_ha"],
+            r["area_km2"],
+        ]
+        for r in report.get("transitions", [])
+    ]
+    return (
+        out_files.get("change_preview"),
+        out_files.get("change_geotiff"),
+        out_files.get("diff_matrix_csv"),
+        out_files.get("diff_report_json"),
+        out_files.get("change_html"),
+        rows,
+        summary_md,
+        report,
+    )
+
+
+def run_stats_space(
+    lulc_input: Any,
+    zones_input: Any,
+    *,
+    zone_field: str = "",
+    class_labels: str = "",
+) -> tuple[str | None, str | None, list[list[Any]], str, dict[str, Any]]:
+    """Run O(1)-RAM zonal statistics by polygon GeoJSON in an isolated temporary folder."""
+    lulc_p = _normalize_file_path(lulc_input)
+    zones_p = _normalize_file_path(zones_input)
+    work_dir = _create_request_workdir("zonal")
+    out_csv = work_dir / f"{lulc_p.stem}_zonal.csv"
+    out_json = work_dir / f"{lulc_p.stem}_zonal.json"
+
+    try:
+        labels_map = _parse_class_labels(class_labels.strip() or None)
+        summary = compute_zonal_stats(
+            lulc_p,
+            zones_p,
+            out_csv,
+            zone_field=zone_field.strip() or None,
+            json_out=out_json,
+            class_labels=labels_map,
+        )
+    except Exception:
+        _remove_workdir(work_dir)
+        raise
+
+    rows = [
+        [
+            r["zone_id"],
+            r["zone_name"],
+            r["class_id"],
+            r["class_name"],
+            r["pixels"],
+            r["percent"],
+            r["area_ha"],
+            r["area_km2"],
+        ]
+        for r in summary.get("rows", [])
+    ]
+    total_px = sum(z.get("valid_pixels", 0) for z in summary.get("zones", []))
+    summary_md = (
+        f"**Zones Processed:** `{summary['zone_count']}` · "
+        f"**Total Valid Pixels:** `{total_px:,}` · "
+        f"**Rows:** `{len(rows)}`"
+    )
+    out_files = summary.get("output_files", {})
+    return (
+        out_files.get("zonal_csv"),
+        out_files.get("zonal_json"),
+        rows,
+        summary_md,
+        summary,
+    )
+
+
+def _gradio_run_diff(
+    before_f: Any,
+    after_f: Any,
+    labels: str,
+    title: str,
+    ps: str,
+    ori: str,
+    html_on: bool,
+) -> tuple[str | None, str | None, str | None, str | None, str | None, list[list[Any]], str, dict[str, Any]]:
+    return run_diff_space(
+        before_f,
+        after_f,
+        class_labels=labels,
+        title=title,
+        page_size=ps,
+        orientation=ori,
+        export_html=bool(html_on),
+    )
+
+
+def _gradio_run_stats(
+    lulc_f: Any,
+    zones_f: Any,
+    z_field: str,
+    labels: str,
+) -> tuple[str | None, str | None, list[list[Any]], str, dict[str, Any]]:
+    return run_stats_space(
+        lulc_f,
+        zones_f,
+        zone_field=z_field,
+        class_labels=labels,
+    )
+
+
 def build_app() -> Any:
     """Construct the Gradio Blocks UI (imports gradio lazily for headless testing)."""
     import gradio as gr
@@ -532,6 +697,88 @@ def build_app() -> Any:
                 fn=_gradio_run_bands,
                 inputs=[b_file, b_mode, b_index, b_comp, b_rgb, b_single, b_cmap, b_title, b_page],
                 outputs=[b_preview, b_tif, b_msg],
+            )
+
+        with gr.Tab("Change Detection (Diff)"):
+            with gr.Row():
+                with gr.Column(scale=1):
+                    d_before = gr.File(label="Before Classified GeoTIFF (t1)", file_types=raster_exts)
+                    d_after = gr.File(label="After Classified GeoTIFF (t2)", file_types=raster_exts)
+                    d_labels = gr.Textbox(
+                        label="Class Labels (id:Name,... optional)",
+                        placeholder="1:Forest,2:Cropland,3:Built-up",
+                    )
+                    d_title = gr.Textbox(label="Map Title (optional)", placeholder="LULC Change 2020 -> 2025")
+                    with gr.Row():
+                        d_page = gr.Dropdown(["a4", "a5", "a3", "letter", "square"], value="a4", label="Page Size")
+                        d_ori = gr.Dropdown(["auto", "landscape", "portrait"], value="auto", label="Orientation")
+                    d_html_on = gr.Checkbox(value=True, label="Export Interactive MapLibre HTML")
+                    d_btn = gr.Button("Run Change Detection", variant="primary")
+                with gr.Column(scale=2):
+                    d_md = gr.Markdown()
+                    d_preview = gr.Image(label="Change Map Preview", type="filepath")
+                    with gr.Row():
+                        d_tif = gr.File(label="Change GeoTIFF")
+                        d_csv = gr.File(label="Transition Matrix CSV")
+                        d_json_f = gr.File(label="Diff Report JSON")
+                        d_html_f = gr.File(label="Interactive HTML")
+                    d_table = gr.Dataframe(
+                        headers=[
+                            "From ID",
+                            "From Class",
+                            "To ID",
+                            "To Class",
+                            "Changed",
+                            "Pixels",
+                            "Share (%)",
+                            "Area (ha)",
+                            "Area (km²)",
+                        ],
+                        label="LULC Transition Matrix",
+                    )
+                    d_json = gr.JSON(label="Full Diff Report")
+
+            d_btn.click(
+                fn=_gradio_run_diff,
+                inputs=[d_before, d_after, d_labels, d_title, d_page, d_ori, d_html_on],
+                outputs=[d_preview, d_tif, d_csv, d_json_f, d_html_f, d_table, d_md, d_json],
+            )
+
+        with gr.Tab("Zonal Stats (Polygon)"):
+            with gr.Row():
+                with gr.Column(scale=1):
+                    z_lulc = gr.File(label="Classified LULC GeoTIFF", file_types=raster_exts)
+                    z_zones = gr.File(label="Zones GeoJSON (.geojson / .json)", file_types=[".geojson", ".json"])
+                    z_field = gr.Textbox(label="Zone Name Property Field (optional)", placeholder="e.g. name or DISTRICT")
+                    z_labels = gr.Textbox(
+                        label="Class Labels (id:Name,... optional)",
+                        placeholder="1:Forest,2:Cropland,3:Built-up",
+                    )
+                    z_btn = gr.Button("Compute Zonal Statistics", variant="primary")
+                with gr.Column(scale=2):
+                    z_md = gr.Markdown()
+                    with gr.Row():
+                        z_csv = gr.File(label="Zonal Stats CSV")
+                        z_json_f = gr.File(label="Zonal Stats JSON")
+                    z_table = gr.Dataframe(
+                        headers=[
+                            "Zone ID",
+                            "Zone Name",
+                            "Class ID",
+                            "Class Name",
+                            "Pixels",
+                            "Share (%)",
+                            "Area (ha)",
+                            "Area (km²)",
+                        ],
+                        label="Per-Polygon Class Breakdown",
+                    )
+                    z_json = gr.JSON(label="Zonal Summary JSON")
+
+            z_btn.click(
+                fn=_gradio_run_stats,
+                inputs=[z_lulc, z_zones, z_field, z_labels],
+                outputs=[z_csv, z_json_f, z_table, z_md, z_json],
             )
 
         with gr.Tab("TIFF Inspector"):

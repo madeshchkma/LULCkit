@@ -381,3 +381,76 @@ min_area_pixels = 4
     rep3 = json.loads((out3 / "cat_report.json").read_text(encoding="utf-8"))
     by_id3 = {c["id"]: c for c in rep3["lulc"]["classes"]}
     assert by_id3[1]["hex"] == "#38A800"  # arcgis-crop palette from wizard recipe
+
+
+def test_spaces_and_browser_diff_zonal_tabs(tmp_path: Path) -> None:
+    """Verify HF Spaces run_diff_space / run_stats_space and Browser Studio diff/zonal UI wiring."""
+    import importlib.util
+    import shutil
+
+    root = Path(__file__).resolve().parent.parent
+    index_html = (root / "docs" / "index.html").read_text(encoding="utf-8")
+    app_js = (root / "docs" / "app.js").read_text(encoding="utf-8")
+    for token in ("tabDiffBtn", "tabZonalBtn", "diffView", "zonalView", "runDiffBtn", "runZonalBtn"):
+        assert token in index_html and token in app_js
+
+    spec = importlib.util.spec_from_file_location("lulckit_spaces_dz", root / "spaces" / "app.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    tr = Affine.translation(500000.0, 2780000.0) @ Affine.scale(10.0, -10.0)
+    b_arr = np.full((12, 12), 1, dtype=np.uint8)
+    a_arr = b_arr.copy()
+    a_arr[:6, :6] = 2
+    b_tif = _write_cat_tif(tmp_path / "b.tif", b_arr, transform=tr)
+    a_tif = _write_cat_tif(tmp_path / "a.tif", a_arr, transform=tr)
+
+    prev_png, chg_tif, mat_csv, rep_json, chg_html, diff_rows, diff_md, diff_rep = mod.run_diff_space(
+        b_tif, a_tif, class_labels="1:Forest,2:Urban", export_html=True
+    )
+    try:
+        assert prev_png and Path(prev_png).is_file()
+        assert chg_tif and Path(chg_tif).is_file()
+        assert mat_csv and Path(mat_csv).is_file()
+        assert rep_json and Path(rep_json).is_file()
+        assert chg_html and Path(chg_html).is_file()
+        assert len(diff_rows) == 2
+        assert "Changed" in diff_md
+        assert diff_rep["summary"]["changed_pixels"] == 36
+    finally:
+        if prev_png:
+            shutil.rmtree(Path(prev_png).parent, ignore_errors=True)
+
+    tf = Transformer.from_crs("EPSG:32645", "EPSG:4326", always_xy=True)
+    pts = [(500000.0, 2779880.0), (500120.0, 2779880.0), (500120.0, 2780000.0), (500000.0, 2780000.0), (500000.0, 2779880.0)]
+    gj_path = tmp_path / "zone.geojson"
+    gj_path.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"name": "FullBlock"},
+                        "geometry": {"type": "Polygon", "coordinates": [[list(tf.transform(x, y)) for x, y in pts]]},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    z_csv, z_json, z_rows, z_md, z_sum = mod.run_stats_space(
+        a_tif, gj_path, zone_field="name", class_labels="1:Forest,2:Urban"
+    )
+    try:
+        assert z_csv and Path(z_csv).is_file()
+        assert z_json and Path(z_json).is_file()
+        assert len(z_rows) == 2
+        assert "FullBlock" in {r[1] for r in z_rows}
+        assert "Zones Processed" in z_md
+        assert z_sum["zone_count"] == 1
+    finally:
+        if z_csv:
+            shutil.rmtree(Path(z_csv).parent, ignore_errors=True)

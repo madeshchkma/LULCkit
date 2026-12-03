@@ -18,6 +18,8 @@ Free GPU-accelerated (ZeroGPU) web UI for **[LULCkit](https://github.com/madeshc
 - **Pretrained & custom ML inference** (`rgb-oem` SegFormer-B4, `rgb-fast` SegFormer-B0, `s2-dw` Dynamic World, plus any custom Hugging Face semantic segmentation repo via `AutoModelForSemanticSegmentation` — SegFormer, UPerNet, Mask2Former, DPT)
 - **Inference quality controls**: optional 4-way flip Test-Time Augmentation (`TTA`) and `O(1)`-RAM tile-level speckle `sieve` filtering
 - **Pre-classified categorical GeoTIFF styling** (`categorical`) with COG output and embedded GDAL ColorTable / `.aux.xml` legends
+- **Multi-Temporal Change Detection (Diff)**: upload two classified GeoTIFFs (even with mismatched CRS/resolution), auto-align grids, and export a binary Change GeoTIFF, transition matrix CSV/JSON, print map, and MapLibre HTML
+- **Zonal Statistics by Polygon**: upload a classified GeoTIFF + polygon GeoJSON (`--zone-field` support) for windowed per-polygon class pixel and hectare tables (CSV/JSON)
 - **Spectral indices & COG exports**: `NDVI`, `NDWI`, `MNDWI`, `NDBI`, `SAVI`, `EVI`, `NBR`, Multi-Band Subset COG, Visual 8-bit RGB COG, and optical composites
 - **Full-page publication print maps** (A4/A5/A3/Letter/Square, X/Y coordinate grids, compass roses, ArcGIS scale bars) + interactive MapLibre HTML + CSV/JSON/GeoJSON reports
 

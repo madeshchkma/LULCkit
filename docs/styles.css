@@ -2052,4 +2052,71 @@ pre.code-block {
   .nav-auth-btn.is-signed-in { padding: 0; width: 32px; justify-content: center; }
 }
 
+.tool-panel {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.tool-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.tool-field {
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tool-field label { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.tool-field input[type="text"],
+.tool-field select {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+.tool-field input[type="file"] { font-size: 12px; color: var(--muted); }
+.tool-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.tool-status { font-size: 13px; color: var(--muted); margin-left: 4px; }
+.tool-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+.tool-kpi-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  padding: 10px 12px;
+}
+.tool-kpi-card small { display: block; font-size: 11.5px; color: var(--muted); }
+.tool-kpi-card strong { font-family: var(--font-display); font-size: 17px; color: var(--ink); }
+.tool-canvas-wrap {
+  background: #ffffff;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 8px;
+  overflow: auto;
+}
+.tool-canvas-wrap canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 540px;
+  object-fit: contain;
+}
+
 .hidden { display: none !important; }

@@ -224,6 +224,8 @@
           <button class="term-tab" type="button" data-term="map">lulc map</button>
           <button class="term-tab" type="button" data-term="bands">lulc bands</button>
           <button class="term-tab" type="button" data-term="clip">lulc clip</button>
+          <button class="term-tab" type="button" data-term="diff">lulc diff</button>
+          <button class="term-tab" type="button" data-term="stats">lulc stats</button>
         </div>
         <pre class="terminal-body" id="termOutput"></pre>
       </div>
@@ -482,6 +484,8 @@
             <div class="tab-buttons">
               <button class="tab-btn active" id="tabPrintBtn" type="button">Print Map</button>
               <button class="tab-btn" id="tabWebMapBtn" type="button">Interactive World Map (3D Globe)</button>
+              <button class="tab-btn" id="tabDiffBtn" type="button">Change Detection (Diff)</button>
+              <button class="tab-btn" id="tabZonalBtn" type="button">Zonal Stats (Polygon)</button>
             </div>
             <div class="export-buttons">
               <button class="btn btn-sm" id="downloadPngBtn" type="button" disabled>Download PNG</button>
@@ -575,6 +579,75 @@
               </div>
               <div class="map-legend hidden" id="mapLegend"></div>
               <div class="map-coords" id="mapCoords">Interactive 3D Globe · Move cursor or search location</div>
+            </div>
+
+            <div id="diffView" class="tool-panel hidden">
+              <div class="tool-controls-grid">
+                <div class="tool-field">
+                  <label for="diffBeforeInput">Before Classified GeoTIFF (t1)</label>
+                  <input id="diffBeforeInput" type="file" accept=".tif,.tiff" />
+                  <label class="check-row" style="margin-top:6px;font-size:12px;">
+                    <input id="diffUseLoadedCheck" type="checkbox" checked />
+                    Use currently loaded Studio raster as Before (t1)
+                  </label>
+                </div>
+                <div class="tool-field">
+                  <label for="diffAfterInput">After Classified GeoTIFF (t2)</label>
+                  <input id="diffAfterInput" type="file" accept=".tif,.tiff" />
+                </div>
+                <div class="tool-field">
+                  <label for="diffLabelsInput">Class Labels (optional: id:Name,...)</label>
+                  <input id="diffLabelsInput" type="text" placeholder="0:Non Boro,1:Early Boro,2:Late Boro" />
+                </div>
+              </div>
+              <div class="tool-action-row">
+                <button class="btn btn-primary btn-sm" id="runDiffBtn" type="button">Run Change Detection</button>
+                <button class="btn btn-sm" id="diffDownloadPngBtn" type="button" disabled>Download Change PNG</button>
+                <button class="btn btn-sm" id="diffDownloadCsvBtn" type="button" disabled>Download Matrix CSV</button>
+                <button class="btn btn-sm" id="diffDownloadJsonBtn" type="button" disabled>Download Diff JSON</button>
+                <span class="tool-status" id="diffStatus">Select Before &amp; After classified GeoTIFFs to compute pixel &amp; area transitions locally in your browser.</span>
+              </div>
+              <div class="tool-kpi-row hidden" id="diffKpis"></div>
+              <div class="tool-canvas-wrap hidden" id="diffCanvasWrap">
+                <canvas id="diffCanvas" width="1080" height="620"></canvas>
+              </div>
+              <div class="table-wrap" id="diffMatrixWrap"></div>
+              <div class="table-wrap" id="diffNetWrap"></div>
+            </div>
+
+            <div id="zonalView" class="tool-panel hidden">
+              <div class="tool-controls-grid">
+                <div class="tool-field">
+                  <label for="zonalTifInput">Classified LULC GeoTIFF</label>
+                  <input id="zonalTifInput" type="file" accept=".tif,.tiff" />
+                  <label class="check-row" style="margin-top:6px;font-size:12px;">
+                    <input id="zonalUseLoadedCheck" type="checkbox" checked />
+                    Use currently loaded Studio raster
+                  </label>
+                </div>
+                <div class="tool-field">
+                  <label for="zonalGeojsonInput">Zone Polygons GeoJSON (.geojson / .json)</label>
+                  <input id="zonalGeojsonInput" type="file" accept=".geojson,.json,application/geo+json,application/json" />
+                </div>
+                <div class="tool-field">
+                  <label for="zonalFieldSelect">Zone Name Property Field</label>
+                  <select id="zonalFieldSelect">
+                    <option value="">Auto (zone_1, zone_2, ...)</option>
+                  </select>
+                </div>
+                <div class="tool-field">
+                  <label for="zonalLabelsInput">Class Labels (optional: id:Name,...)</label>
+                  <input id="zonalLabelsInput" type="text" placeholder="0:Non Boro,1:Early Boro,2:Late Boro" />
+                </div>
+              </div>
+              <div class="tool-action-row">
+                <button class="btn btn-primary btn-sm" id="runZonalBtn" type="button">Compute Zonal Stats</button>
+                <button class="btn btn-sm" id="zonalDownloadCsvBtn" type="button" disabled>Download Zonal CSV</button>
+                <button class="btn btn-sm" id="zonalDownloadJsonBtn" type="button" disabled>Download Zonal JSON</button>
+                <span class="tool-status" id="zonalStatus">Load a classified GeoTIFF and a polygon GeoJSON to summarize pixels &amp; hectares per zone locally.</span>
+              </div>
+              <div class="tool-kpi-row hidden" id="zonalKpis"></div>
+              <div class="table-wrap" id="zonalTableWrap"></div>
             </div>
           </div>
 

@@ -1953,19 +1953,24 @@
     $("identifyBar").textContent = "Measurements cleared";
   });
 
-  $("tabPrintBtn").addEventListener("click", () => {
-    $("tabPrintBtn").classList.add("active");
-    $("tabWebMapBtn").classList.remove("active");
-    $("printView").classList.remove("hidden");
-    $("webMapView").classList.add("hidden");
-  });
-  $("tabWebMapBtn").addEventListener("click", () => {
-    $("tabWebMapBtn").classList.add("active");
-    $("tabPrintBtn").classList.remove("active");
-    $("webMapView").classList.remove("hidden");
-    $("printView").classList.add("hidden");
-    syncWebMap();
-  });
+  function setActiveStudioTab(tab) {
+    const map = {
+      print: [$("tabPrintBtn"), $("printView")],
+      webmap: [$("tabWebMapBtn"), $("webMapView")],
+      diff: [$("tabDiffBtn"), $("diffView")],
+      zonal: [$("tabZonalBtn"), $("zonalView")],
+    };
+    Object.entries(map).forEach(([k, [btn, view]]) => {
+      if (btn) btn.classList.toggle("active", k === tab);
+      if (view) view.classList.toggle("hidden", k !== tab);
+    });
+    if (tab === "webmap") syncWebMap();
+  }
+
+  $("tabPrintBtn").addEventListener("click", () => setActiveStudioTab("print"));
+  $("tabWebMapBtn").addEventListener("click", () => setActiveStudioTab("webmap"));
+  if ($("tabDiffBtn")) $("tabDiffBtn").addEventListener("click", () => setActiveStudioTab("diff"));
+  if ($("tabZonalBtn")) $("tabZonalBtn").addEventListener("click", () => setActiveStudioTab("zonal"));
 
   $("projSelect")?.addEventListener("change", () => {
     if (state.map && typeof state.map.setProjection === "function") {
@@ -2200,6 +2205,23 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
   Clipped Size   5,214 × 4,890 px (1 band, GDAL ColorTable preserved)
   <span class="t-green">✔ Saved clipped GeoTIFF</span> → bogura_clip.tif`,
     },
+    diff: {
+      cmd: 'lulc diff boro_2020.tif boro_2025.tif -o ./diff_out --class-labels "1:Forest,2:Cropland,3:Built-up" --html',
+      html: `<span class="t-prompt">$</span> <span class="t-cmd">lulc diff boro_2020.tif boro_2025.tif -o ./diff_out --class-labels "1:Forest,2:Cropland,3:Built-up" --html</span>
+<span class="t-dim">Streaming 1024×1024 windows · Nearest-neighbor grid alignment</span>
+  <span class="t-green">✔ Change GeoTIFF</span>      diff_out/boro_2020_vs_boro_2025_change.tif (0=Persist, 1=Changed)
+  <span class="t-green">✔ Transition Matrix</span>   diff_out/boro_2020_vs_boro_2025_diff_matrix.csv (42.80 ha changed)
+  <span class="t-cyan">✔ Interactive HTML</span>    diff_out/boro_2020_vs_boro_2025_change_map.html`,
+    },
+    stats: {
+      cmd: "lulc stats lulc_2025.tif districts.geojson -o zonal.csv --zone-field name --json-out zonal.json",
+      html: `<span class="t-prompt">$</span> <span class="t-cmd">lulc stats lulc_2025.tif districts.geojson -o zonal.csv --zone-field name --json-out zonal.json</span>
+<span class="t-dim">Streaming 2048×2048 polygon bbox windows · WGS84 geodesic areas</span>
+  Zone            Class           Pixels    Share    Area (ha)
+  Bogura Sadar    Cropland       184,210    61.4%    1,842.10 ha
+  Sherpur         Cropland       241,900    74.2%    2,419.00 ha
+  <span class="t-green">✔ Exported CSV &amp; JSON</span> → zonal.csv, zonal.json`,
+    },
   };
 
   let activeTermKey = "inspect";
@@ -2347,4 +2369,614 @@ Running categorical (56 tiles) ━━━━━━━━━━━━━━━━�
     });
     syncActiveChapter();
   }
+
+  // --- Client-Side Change Detection (Diff) & Zonal Polygon Statistics ---
+  const toolState = { diffReport: null, zonalReport: null };
+
+  function parseClassLabelsText(raw) {
+    const map = new Map();
+    if (!raw || !raw.trim()) return map;
+    raw.split(",").forEach((tok) => {
+      const idx = tok.indexOf(":");
+      if (idx > 0) {
+        const cid = parseInt(tok.slice(0, idx).trim(), 10);
+        const name = tok.slice(idx + 1).trim();
+        if (Number.isFinite(cid) && name) map.set(cid, name);
+      }
+    });
+    return map;
+  }
+
+  function studioClassNamesMap() {
+    const m = new Map();
+    (state.classes || []).forEach((c) => m.set(Number(c.id), c.name));
+    return m;
+  }
+
+  async function decodeSingleBandForTool(file, maxDim = 1200) {
+    const tiff = await GeoTIFF.fromBlob(file);
+    const image = await tiff.getImage();
+    const width = image.getWidth();
+    const height = image.getHeight();
+    const scale = Math.min(1, maxDim / Math.max(width, height, 1));
+    const readW = Math.max(1, Math.round(width * scale));
+    const readH = Math.max(1, Math.round(height * scale));
+    const rasters = await image.readRasters({ width: readW, height: readH, resampleMethod: "nearest" });
+    const meta = extractSpatialMeta(image);
+    const fd = image.fileDirectory || {};
+    const nodata = fd.GDAL_NODATA !== undefined ? Number(fd.GDAL_NODATA) : null;
+    const scaleArea = (width * height) / (readW * readH);
+    return {
+      fileName: file.name,
+      band: rasters[0],
+      width,
+      height,
+      readW,
+      readH,
+      scaleArea,
+      nodata: Number.isFinite(nodata) ? nodata : null,
+      ...meta,
+    };
+  }
+
+  function loadedStudioAsToolRaster() {
+    if (!state.rasters || !state.rasters.length) return null;
+    const scaleArea = (state.width * state.height) / (state.readW * state.readH);
+    return {
+      fileName: state.fileName || "loaded_raster.tif",
+      band: state.rasters[0],
+      width: state.width,
+      height: state.height,
+      readW: state.readW,
+      readH: state.readH,
+      scaleArea,
+      nodata: state.nodata ?? null,
+      epsg: state.epsg,
+      crsLabel: state.crsLabel,
+      isProjected: state.isProjected,
+      isGeographic: state.isGeographic,
+      boundsNative: state.boundsNative,
+      boundsWgs84: state.boundsWgs84,
+      pixelAreaM2: state.pixelAreaM2,
+    };
+  }
+
+  function drawDiffCanvas(changeArr, rw, rh, titleText) {
+    const cv = $("diffCanvas");
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+    const cw = cv.width;
+    const ch = cv.height;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, cw, ch);
+
+    const padX = 36;
+    const padTop = 44;
+    const padBot = 46;
+    const availW = cw - padX * 2;
+    const availH = ch - padTop - padBot;
+    const s = Math.min(availW / rw, availH / rh);
+    const drawW = Math.max(1, Math.round(rw * s));
+    const drawH = Math.max(1, Math.round(rh * s));
+    const ox = Math.round((cw - drawW) / 2);
+    const oy = Math.round(padTop + (availH - drawH) / 2);
+
+    const off = document.createElement("canvas");
+    off.width = rw;
+    off.height = rh;
+    const octx = off.getContext("2d");
+    const imgData = octx.createImageData(rw, rh);
+    const px = imgData.data;
+    for (let i = 0; i < changeArr.length; i++) {
+      const v = changeArr[i];
+      const p = i * 4;
+      if (v === 0) {
+        px[p] = 215; px[p + 1] = 222; px[p + 2] = 230; px[p + 3] = 255;
+      } else if (v === 1) {
+        px[p] = 220; px[p + 1] = 38; px[p + 2] = 38; px[p + 3] = 255;
+      } else {
+        px[p] = 248; px[p + 1] = 250; px[p + 2] = 252; px[p + 3] = 255;
+      }
+    }
+    octx.putImageData(imgData, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, ox, oy, drawW, drawH);
+    ctx.strokeStyle = "#1e293b";
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(ox, oy, drawW, drawH);
+
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "bold 16px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(titleText, cw / 2, 26);
+
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "left";
+    const legY = ch - 18;
+    ctx.fillStyle = "#d7dee6";
+    ctx.fillRect(cw / 2 - 190, legY - 11, 14, 14);
+    ctx.strokeRect(cw / 2 - 190, legY - 11, 14, 14);
+    ctx.fillStyle = "#0f172a";
+    ctx.fillText("No Change / Persistence", cw / 2 - 170, legY);
+
+    ctx.fillStyle = "#dc2626";
+    ctx.fillRect(cw / 2 + 20, legY - 11, 14, 14);
+    ctx.strokeRect(cw / 2 + 20, legY - 11, 14, 14);
+    ctx.fillStyle = "#0f172a";
+    ctx.fillText("Changed Class", cw / 2 + 40, legY);
+  }
+
+  async function runBrowserDiff() {
+    const statusEl = $("diffStatus");
+    try {
+      const useLoaded = $("diffUseLoadedCheck")?.checked;
+      let beforeData = useLoaded ? loadedStudioAsToolRaster() : null;
+      const beforeFile = $("diffBeforeInput")?.files?.[0];
+      if (!beforeData && beforeFile) {
+        statusEl.textContent = "Decoding Before (t1) GeoTIFF...";
+        beforeData = await decodeSingleBandForTool(beforeFile);
+      }
+      const afterFile = $("diffAfterInput")?.files?.[0];
+      if (!beforeData || !afterFile) {
+        statusEl.textContent = "Please provide both Before (t1) and After (t2) classified GeoTIFFs.";
+        return;
+      }
+
+      statusEl.textContent = "Decoding After (t2) GeoTIFF & computing transitions...";
+      const afterData = await decodeSingleBandForTool(afterFile);
+
+      const userLabels = parseClassLabelsText($("diffLabelsInput")?.value || "");
+      const studioLabels = studioClassNamesMap();
+      const labelOf = (cid) => userLabels.get(cid) || studioLabels.get(cid) || `Class ${cid}`;
+
+      const rw = beforeData.readW;
+      const rh = beforeData.readH;
+      const bBand = beforeData.band;
+      const aBand = afterData.band;
+      const bNd = beforeData.nodata;
+      const aNd = afterData.nodata;
+
+      const sameBounds =
+        beforeData.epsg === afterData.epsg &&
+        beforeData.boundsNative &&
+        afterData.boundsNative &&
+        Math.abs(beforeData.boundsNative[0] - afterData.boundsNative[0]) < 1e-6 &&
+        Math.abs(beforeData.boundsNative[1] - afterData.boundsNative[1]) < 1e-6 &&
+        Math.abs(beforeData.boundsNative[2] - afterData.boundsNative[2]) < 1e-6 &&
+        Math.abs(beforeData.boundsNative[3] - afterData.boundsNative[3]) < 1e-6 &&
+        rw === afterData.readW &&
+        rh === afterData.readH;
+
+      const bMinX = beforeData.boundsNative[0];
+      const bMinY = beforeData.boundsNative[1];
+      const bMaxX = beforeData.boundsNative[2];
+      const bMaxY = beforeData.boundsNative[3];
+      const aMinX = afterData.boundsNative[0];
+      const aMinY = afterData.boundsNative[1];
+      const aMaxX = afterData.boundsNative[2];
+      const aMaxY = afterData.boundsNative[3];
+      const bDx = bMaxX - bMinX;
+      const bDy = bMaxY - bMinY;
+      const aDx = aMaxX - aMinX;
+      const aDy = aMaxY - aMinY;
+
+      let coordProj = null;
+      if (!sameBounds && beforeData.epsg && afterData.epsg && beforeData.epsg !== afterData.epsg) {
+        const bDef = ensureProjDef(beforeData.epsg);
+        const aDef = ensureProjDef(afterData.epsg);
+        if (bDef && aDef) coordProj = (x, y) => proj4(bDef, aDef, [x, y]);
+      }
+
+      const changeArr = new Uint8Array(rw * rh);
+      changeArr.fill(255);
+      const transCounts = new Map();
+      let validSample = 0;
+      let changedSample = 0;
+
+      for (let r = 0; r < rh; r++) {
+        const yB = bMaxY - ((r + 0.5) / rh) * bDy;
+        for (let c = 0; c < rw; c++) {
+          const i = r * rw + c;
+          const bv = Math.round(Number(bBand[i]));
+          if (!Number.isFinite(bv) || bv === 255 || (bNd !== null && bv === bNd)) continue;
+
+          let av;
+          if (sameBounds) {
+            av = Math.round(Number(aBand[i]));
+          } else {
+            let xA = bMinX + ((c + 0.5) / rw) * bDx;
+            let yA = yB;
+            if (coordProj) [xA, yA] = coordProj(xA, yA);
+            if (xA < aMinX || xA > aMaxX || yA < aMinY || yA > aMaxY) continue;
+            const ac = Math.min(afterData.readW - 1, Math.max(0, Math.floor(((xA - aMinX) / aDx) * afterData.readW)));
+            const ar = Math.min(afterData.readH - 1, Math.max(0, Math.floor(((aMaxY - yA) / aDy) * afterData.readH)));
+            av = Math.round(Number(aBand[ar * afterData.readW + ac]));
+          }
+          if (!Number.isFinite(av) || av === 255 || (aNd !== null && av === aNd)) continue;
+
+          validSample++;
+          const isChg = bv !== av;
+          changeArr[i] = isChg ? 1 : 0;
+          if (isChg) changedSample++;
+          const key = `${bv}|${av}`;
+          transCounts.set(key, (transCounts.get(key) || 0) + 1);
+        }
+      }
+
+      const pxAreaM2 = beforeData.pixelAreaM2 ? beforeData.pixelAreaM2 * beforeData.scaleArea : null;
+      const scalePx = beforeData.scaleArea;
+      const totalFullPx = Math.round(validSample * scalePx);
+      const changedFullPx = Math.round(changedSample * scalePx);
+      const changePct = validSample > 0 ? (changedSample / validSample) * 100 : 0;
+      const validHa = pxAreaM2 ? (validSample * pxAreaM2) / 10000 : null;
+      const changedHa = pxAreaM2 ? (changedSample * pxAreaM2) / 10000 : null;
+
+      const transitions = [];
+      const netMap = new Map();
+      const ensureNet = (cid) => {
+        if (!netMap.has(cid)) {
+          netMap.set(cid, { class_id: cid, class_name: labelOf(cid), before: 0, after: 0, persist: 0 });
+        }
+        return netMap.get(cid);
+      };
+
+      Array.from(transCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .forEach(([key, cnt]) => {
+          const [fId, tId] = key.split("|").map(Number);
+          const fullPx = Math.round(cnt * scalePx);
+          const pct = validSample > 0 ? Number(((cnt / validSample) * 100).toFixed(4)) : 0;
+          const ha = pxAreaM2 ? Number(((cnt * pxAreaM2) / 10000).toFixed(4)) : null;
+          const km2 = pxAreaM2 ? Number(((cnt * pxAreaM2) / 1000000).toFixed(6)) : null;
+          transitions.push({
+            from_class_id: fId,
+            from_class_name: labelOf(fId),
+            to_class_id: tId,
+            to_class_name: labelOf(tId),
+            changed: fId !== tId,
+            pixels: fullPx,
+            percent: pct,
+            area_ha: ha,
+            area_km2: km2,
+          });
+          ensureNet(fId).before += cnt;
+          ensureNet(tId).after += cnt;
+          if (fId === tId) ensureNet(fId).persist += cnt;
+        });
+
+      const classNet = Array.from(netMap.values())
+        .sort((a, b) => a.class_id - b.class_id)
+        .map((n) => ({
+          class_id: n.class_id,
+          class_name: n.class_name,
+          before_ha: pxAreaM2 ? Number(((n.before * pxAreaM2) / 10000).toFixed(4)) : null,
+          after_ha: pxAreaM2 ? Number(((n.after * pxAreaM2) / 10000).toFixed(4)) : null,
+          net_ha: pxAreaM2 ? Number((((n.after - n.before) * pxAreaM2) / 10000).toFixed(4)) : null,
+          loss_px: Math.round((n.before - n.persist) * scalePx),
+          gain_px: Math.round((n.after - n.persist) * scalePx),
+          net_px: Math.round((n.after - n.before) * scalePx),
+        }));
+
+      toolState.diffReport = {
+        before_file: beforeData.fileName,
+        after_file: afterData.fileName,
+        aligned_after: !sameBounds,
+        summary: {
+          valid_overlap_pixels: totalFullPx,
+          changed_pixels: changedFullPx,
+          change_percent: Number(changePct.toFixed(4)),
+          persistence_percent: Number((100 - changePct).toFixed(4)),
+          valid_area_ha: validHa !== null ? Number(validHa.toFixed(4)) : null,
+          changed_area_ha: changedHa !== null ? Number(changedHa.toFixed(4)) : null,
+        },
+        transitions,
+        class_net_change: classNet,
+      };
+
+      $("diffKpis").classList.remove("hidden");
+      $("diffKpis").innerHTML = `
+        <div class="tool-kpi-card"><small>Overlap Pixels</small><strong>${totalFullPx.toLocaleString()}</strong></div>
+        <div class="tool-kpi-card"><small>Changed Share</small><strong>${changePct.toFixed(2)}%</strong></div>
+        <div class="tool-kpi-card"><small>Persistence</small><strong>${(100 - changePct).toFixed(2)}%</strong></div>
+        <div class="tool-kpi-card"><small>Changed Area</small><strong>${changedHa !== null ? `${changedHa.toLocaleString(undefined, { maximumFractionDigits: 2 })} ha` : "N/A"}</strong></div>
+      `;
+
+      $("diffCanvasWrap").classList.remove("hidden");
+      drawDiffCanvas(changeArr, rw, rh, `LULC Change: ${beforeData.fileName} -> ${afterData.fileName}`);
+
+      $("diffMatrixWrap").innerHTML = `
+        <table class="data-table">
+          <thead><tr><th>From</th><th>To</th><th>Changed</th><th>Pixels</th><th>Share %</th><th>Area (ha)</th></tr></thead>
+          <tbody>${transitions.slice(0, 30).map((r) => `
+            <tr>
+              <td>${r.from_class_id}: ${escapeXml(r.from_class_name)}</td>
+              <td>${r.to_class_id}: ${escapeXml(r.to_class_name)}</td>
+              <td>${r.changed ? "Yes" : "No"}</td>
+              <td>${r.pixels.toLocaleString()}</td>
+              <td>${r.percent.toFixed(2)}%</td>
+              <td>${r.area_ha !== null ? r.area_ha.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "-"}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>`;
+
+      $("diffNetWrap").innerHTML = `
+        <table class="data-table" style="margin-top:10px;">
+          <thead><tr><th>Class</th><th>Before (ha)</th><th>After (ha)</th><th>Loss (px)</th><th>Gain (px)</th><th>Net (ha)</th></tr></thead>
+          <tbody>${classNet.map((n) => `
+            <tr>
+              <td>${n.class_id}: ${escapeXml(n.class_name)}</td>
+              <td>${n.before_ha !== null ? n.before_ha.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "-"}</td>
+              <td>${n.after_ha !== null ? n.after_ha.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "-"}</td>
+              <td>${n.loss_px.toLocaleString()}</td>
+              <td>${n.gain_px.toLocaleString()}</td>
+              <td>${n.net_ha !== null ? `${n.net_ha >= 0 ? "+" : ""}${n.net_ha.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : "-"}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>`;
+
+      $("diffDownloadPngBtn").disabled = false;
+      $("diffDownloadCsvBtn").disabled = false;
+      $("diffDownloadJsonBtn").disabled = false;
+      statusEl.textContent = `Done: ${transitions.length} transition pair(s) computed locally (${beforeData.scaleArea > 1 ? "preview-sampled" : "exact"}).`;
+    } catch (err) {
+      statusEl.textContent = `Diff error: ${err.message}`;
+    }
+  }
+
+  function pointInRing(x, y, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = ring[i][0], yi = ring[i][1];
+      const xj = ring[j][0], yj = ring[j][1];
+      const intersect = (yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-18) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function pointInPolyRings(x, y, rings) {
+    if (!rings.length || !pointInRing(x, y, rings[0])) return false;
+    for (let h = 1; h < rings.length; h++) {
+      if (pointInRing(x, y, rings[h])) return false;
+    }
+    return true;
+  }
+
+  function pointInGeometry(x, y, geom) {
+    if (!geom) return false;
+    if (geom.type === "Polygon") return pointInPolyRings(x, y, geom.coordinates || []);
+    if (geom.type === "MultiPolygon") {
+      return (geom.coordinates || []).some((polyRings) => pointInPolyRings(x, y, polyRings));
+    }
+    return false;
+  }
+
+  function reprojectGeojsonGeometry(geom, projFn) {
+    const mapRing = (ring) => ring.map((pt) => projFn(pt[0], pt[1]));
+    if (geom.type === "Polygon") {
+      return { type: "Polygon", coordinates: (geom.coordinates || []).map(mapRing) };
+    }
+    if (geom.type === "MultiPolygon") {
+      return {
+        type: "MultiPolygon",
+        coordinates: (geom.coordinates || []).map((poly) => poly.map(mapRing)),
+      };
+    }
+    return null;
+  }
+
+  function geometryBbox(geom) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const scan = (ring) => ring.forEach(([x, y]) => {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    });
+    if (geom.type === "Polygon") (geom.coordinates || []).forEach(scan);
+    else if (geom.type === "MultiPolygon") (geom.coordinates || []).forEach((p) => p.forEach(scan));
+    return [minX, minY, maxX, maxY];
+  }
+
+  function extractGeojsonFeatures(raw) {
+    if (raw.type === "FeatureCollection") return (raw.features || []).filter((f) => f && f.geometry);
+    if (raw.type === "Feature" && raw.geometry) return [raw];
+    if (raw.type === "Polygon" || raw.type === "MultiPolygon") return [{ type: "Feature", properties: {}, geometry: raw }];
+    return [];
+  }
+
+  if ($("zonalGeojsonInput")) {
+    $("zonalGeojsonInput").addEventListener("change", async (ev) => {
+      const f = ev.target.files?.[0];
+      const sel = $("zonalFieldSelect");
+      if (!f || !sel) return;
+      try {
+        const raw = JSON.parse(await f.text());
+        const feats = extractGeojsonFeatures(raw);
+        const keys = new Set();
+        feats.forEach((ft) => {
+          Object.keys(ft.properties || {}).forEach((k) => keys.add(k));
+        });
+        sel.innerHTML = `<option value="">Auto (zone_1, zone_2, ...)</option>` +
+          Array.from(keys).map((k) => `<option value="${escapeXml(k)}">${escapeXml(k)}</option>`).join("");
+      } catch (_) {
+        sel.innerHTML = `<option value="">Auto (zone_1, zone_2, ...)</option>`;
+      }
+    });
+  }
+
+  async function runBrowserZonal() {
+    const statusEl = $("zonalStatus");
+    try {
+      const useLoaded = $("zonalUseLoadedCheck")?.checked;
+      let rasData = useLoaded ? loadedStudioAsToolRaster() : null;
+      const tifFile = $("zonalTifInput")?.files?.[0];
+      if (!rasData && tifFile) {
+        statusEl.textContent = "Decoding classified GeoTIFF...";
+        rasData = await decodeSingleBandForTool(tifFile);
+      }
+      const gjFile = $("zonalGeojsonInput")?.files?.[0];
+      if (!rasData || !gjFile) {
+        statusEl.textContent = "Please provide a classified GeoTIFF and a polygon GeoJSON file.";
+        return;
+      }
+
+      statusEl.textContent = "Reprojecting polygons & accumulating zonal areas...";
+      const rawGj = JSON.parse(await gjFile.text());
+      const features = extractGeojsonFeatures(rawGj);
+      if (!features.length) {
+        statusEl.textContent = "No Polygon or MultiPolygon features found in GeoJSON.";
+        return;
+      }
+
+      let srcCrs = "EPSG:4326";
+      if (rawGj.crs?.properties?.name) srcCrs = String(rawGj.crs.properties.name);
+      let projFn = (x, y) => [x, y];
+      if (rasData.epsg) {
+        const dstDef = ensureProjDef(rasData.epsg);
+        if (dstDef && dstDef !== srcCrs) {
+          projFn = (x, y) => proj4(srcCrs, dstDef, [x, y]);
+        }
+      }
+
+      const zoneField = $("zonalFieldSelect")?.value || "";
+      const userLabels = parseClassLabelsText($("zonalLabelsInput")?.value || "");
+      const studioLabels = studioClassNamesMap();
+      const labelOf = (cid) => userLabels.get(cid) || studioLabels.get(cid) || `Class ${cid}`;
+
+      const [minX, minY, maxX, maxY] = rasData.boundsNative;
+      const dx = maxX - minX;
+      const dy = maxY - minY;
+      const rw = rasData.readW;
+      const rh = rasData.readH;
+      const pxAreaM2 = rasData.pixelAreaM2 ? rasData.pixelAreaM2 * rasData.scaleArea : null;
+      const nd = rasData.nodata;
+
+      const flatRows = [];
+      let totalValidPx = 0;
+
+      features.forEach((feat, idx) => {
+        const reprojGeom = reprojectGeojsonGeometry(feat.geometry, projFn);
+        if (!reprojGeom) return;
+        const props = feat.properties || {};
+        const zoneId = feat.id !== undefined && feat.id !== null ? String(feat.id) : String(idx + 1);
+        const zoneName = zoneField && props[zoneField] !== undefined && String(props[zoneField]).trim()
+          ? String(props[zoneField]).trim()
+          : `zone_${idx + 1}`;
+
+        const [gx0, gy0, gx1, gy1] = geometryBbox(reprojGeom);
+        const c0 = Math.max(0, Math.floor(((gx0 - minX) / dx) * rw));
+        const c1 = Math.min(rw - 1, Math.ceil(((gx1 - minX) / dx) * rw));
+        const r0 = Math.max(0, Math.floor(((maxY - gy1) / dy) * rh));
+        const r1 = Math.min(rh - 1, Math.ceil(((maxY - gy0) / dy) * rh));
+
+        const clsCounts = new Map();
+        let zSamplePx = 0;
+        if (c1 >= c0 && r1 >= r0) {
+          for (let r = r0; r <= r1; r++) {
+            const py = maxY - ((r + 0.5) / rh) * dy;
+            for (let c = c0; c <= c1; c++) {
+              const px = minX + ((c + 0.5) / rw) * dx;
+              if (!pointInGeometry(px, py, reprojGeom)) continue;
+              const val = Math.round(Number(rasData.band[r * rw + c]));
+              if (!Number.isFinite(val) || val === 255 || (nd !== null && val === nd)) continue;
+              zSamplePx++;
+              clsCounts.set(val, (clsCounts.get(val) || 0) + 1);
+            }
+          }
+        }
+
+        const zFullPx = Math.round(zSamplePx * rasData.scaleArea);
+        totalValidPx += zFullPx;
+        Array.from(clsCounts.keys()).sort((a, b) => a - b).forEach((cid) => {
+          const cnt = clsCounts.get(cid);
+          const fullPx = Math.round(cnt * rasData.scaleArea);
+          const pct = zSamplePx > 0 ? Number(((cnt / zSamplePx) * 100).toFixed(4)) : 0;
+          const ha = pxAreaM2 ? Number(((cnt * pxAreaM2) / 10000).toFixed(4)) : null;
+          const km2 = pxAreaM2 ? Number(((cnt * pxAreaM2) / 1000000).toFixed(6)) : null;
+          flatRows.push({
+            zone_id: zoneId,
+            zone_name: zoneName,
+            class_id: cid,
+            class_name: labelOf(cid),
+            pixels: fullPx,
+            percent: pct,
+            area_ha: ha,
+            area_km2: km2,
+          });
+        });
+      });
+
+      toolState.zonalReport = {
+        raster: rasData.fileName,
+        zones_file: gjFile.name,
+        zone_field: zoneField || null,
+        zone_count: features.length,
+        rows: flatRows,
+      };
+
+      const totalHa = pxAreaM2 ? (totalValidPx * (pxAreaM2 / rasData.scaleArea)) / 10000 : null;
+      $("zonalKpis").classList.remove("hidden");
+      $("zonalKpis").innerHTML = `
+        <div class="tool-kpi-card"><small>Polygon Zones</small><strong>${features.length}</strong></div>
+        <div class="tool-kpi-card"><small>Rows Generated</small><strong>${flatRows.length}</strong></div>
+        <div class="tool-kpi-card"><small>Total Valid Pixels</small><strong>${totalValidPx.toLocaleString()}</strong></div>
+        <div class="tool-kpi-card"><small>Total Zonal Area</small><strong>${totalHa !== null ? `${totalHa.toLocaleString(undefined, { maximumFractionDigits: 2 })} ha` : "N/A"}</strong></div>
+      `;
+
+      $("zonalTableWrap").innerHTML = `
+        <table class="data-table">
+          <thead><tr><th>Zone ID</th><th>Zone Name</th><th>Class</th><th>Pixels</th><th>Share %</th><th>Area (ha)</th><th>Area (km²)</th></tr></thead>
+          <tbody>${flatRows.map((r) => `
+            <tr>
+              <td>${escapeXml(r.zone_id)}</td>
+              <td>${escapeXml(r.zone_name)}</td>
+              <td>${r.class_id}: ${escapeXml(r.class_name)}</td>
+              <td>${r.pixels.toLocaleString()}</td>
+              <td>${r.percent.toFixed(2)}%</td>
+              <td>${r.area_ha !== null ? r.area_ha.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "-"}</td>
+              <td>${r.area_km2 !== null ? r.area_km2.toLocaleString(undefined, { maximumFractionDigits: 4 }) : "-"}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>`;
+
+      $("zonalDownloadCsvBtn").disabled = false;
+      $("zonalDownloadJsonBtn").disabled = false;
+      statusEl.textContent = `Computed ${flatRows.length} zonal class row(s) across ${features.length} polygon(s) locally.`;
+    } catch (err) {
+      statusEl.textContent = `Zonal stats error: ${err.message}`;
+    }
+  }
+
+  $("runDiffBtn")?.addEventListener("click", runBrowserDiff);
+  $("diffDownloadPngBtn")?.addEventListener("click", () => {
+    const cv = $("diffCanvas");
+    if (cv) cv.toBlob((blob) => blob && downloadBlob(blob, "lulckit_change_map.png"), "image/png");
+  });
+  $("diffDownloadCsvBtn")?.addEventListener("click", () => {
+    if (!toolState.diffReport) return;
+    const csv = "from_class_id,from_class_name,to_class_id,to_class_name,changed,pixels,percent,area_ha,area_km2\n" +
+      toolState.diffReport.transitions
+        .map((r) => `${r.from_class_id},"${r.from_class_name.replace(/"/g, '""')}",${r.to_class_id},"${r.to_class_name.replace(/"/g, '""')}",${r.changed},${r.pixels},${r.percent},${r.area_ha ?? ""},${r.area_km2 ?? ""}`)
+        .join("\n");
+    downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), "lulckit_diff_matrix.csv");
+  });
+  $("diffDownloadJsonBtn")?.addEventListener("click", () => {
+    if (!toolState.diffReport) return;
+    downloadBlob(new Blob([JSON.stringify(toolState.diffReport, null, 2)], { type: "application/json" }), "lulckit_diff_report.json");
+  });
+
+  $("runZonalBtn")?.addEventListener("click", runBrowserZonal);
+  $("zonalDownloadCsvBtn")?.addEventListener("click", () => {
+    if (!toolState.zonalReport) return;
+    const csv = "zone_id,zone_name,class_id,class_name,pixels,percent,area_ha,area_km2\n" +
+      toolState.zonalReport.rows
+        .map((r) => `"${r.zone_id.replace(/"/g, '""')}","${r.zone_name.replace(/"/g, '""')}",${r.class_id},"${r.class_name.replace(/"/g, '""')}",${r.pixels},${r.percent},${r.area_ha ?? ""},${r.area_km2 ?? ""}`)
+        .join("\n");
+    downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), "lulckit_zonal_stats.csv");
+  });
+  $("zonalDownloadJsonBtn")?.addEventListener("click", () => {
+    if (!toolState.zonalReport) return;
+    downloadBlob(new Blob([JSON.stringify(toolState.zonalReport, null, 2)], { type: "application/json" }), "lulckit_zonal_stats.json");
+  });
 })();
