@@ -1866,6 +1866,14 @@
   }
 
   $("modeSelect").addEventListener("change", () => {
+    const mode = $("modeSelect").value;
+    if (mode === "diff" || mode === "zonal") {
+      setActiveStudioTab(mode);
+      return;
+    }
+    if (!$("diffView")?.classList.contains("hidden") || !$("zonalView")?.classList.contains("hidden")) {
+      setActiveStudioTab("print");
+    }
     updateControlVisibility();
     renderAll();
   });
@@ -1960,6 +1968,16 @@
       diff: [$("tabDiffBtn"), $("diffView")],
       zonal: [$("tabZonalBtn"), $("zonalView")],
     };
+    const isToolTab = tab === "diff" || tab === "zonal";
+    document.querySelector(".gis-toolbar")?.classList.toggle("hidden", isToolTab);
+    if ($("modeSelect")) {
+      if (isToolTab) {
+        $("modeSelect").value = tab;
+      } else if ($("modeSelect").value === "diff" || $("modeSelect").value === "zonal") {
+        $("modeSelect").value = "categorical";
+        updateControlVisibility();
+      }
+    }
     Object.entries(map).forEach(([k, [btn, view]]) => {
       if (btn) btn.classList.toggle("active", k === tab);
       if (view) view.classList.toggle("hidden", k !== tab);
