@@ -5,6 +5,27 @@ All notable changes to `LULCkit` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `lulc diff` (`src/lulckit/diff.py`) for O(1)-RAM multi-temporal change detection with automatic nearest-neighbor grid alignment, transition matrix CSV/JSON, net class gain/loss summary, `<stem>_change.tif`, print preview, and MapLibre HTML export.
+- `lulc stats` (`src/lulckit/zonal.py`) for O(1)-RAM windowed zonal LULC statistics by polygon GeoJSON (`--zone-field`, `--json-out`, flat CSV).
+- `--config <recipe.toml|yaml>` on `lulc map` with explicit CLI-flag override precedence, plus `.toml` recipe export at the end of `lulc wizard`.
+- `lulc doctor` (and `--json`) diagnostic command reporting `rasterio`, `GDAL`, `pyproj`, `torch`, `transformers`, CUDA/MPS accelerator status, `~/.cache/lulckit/`, and QGIS/RustGIS plugin status.
+- `lulc --version --json` runtime version output.
+- `--simplify` option on `lulc map` / `export_vector_geojson` for lightweight simplified WGS84 GeoJSON exports with RFC 7946 `bbox`.
+- `--arrow-pos` support in `lulc bands` print maps and forwarded `--tta`, `--sieve-size`, `--save-confidence`, `--qml`, `--sld`, `--dpi`, `--nodata-value`, `--rgb-bands`, and `--s2-bands` flags in `lulc batch`.
+- Automated offline QGIS & RustGIS plugin smoke tests (`tests/test_plugins.py`).
+
+### Changed
+- Deduplicated all 7 spectral index formulas (`ndvi`, `ndwi`, `mndwi`, `ndbi`, `savi`, `evi`, `nbr`) into `lulckit.geo` shared by both `inspect`/`map` summaries and `lulc bands --index`.
+- Optimized `export_vector_geojson` with streaming windows, batched `shapely.transform` + `pyproj.Transformer` reprojection, and WGS84 fast-path pass-through.
+- Added exact 2D per-pixel WGS84 geodesic area computation for rotated/sheared geographic rasters in `compute_row_pixel_areas_m2`.
+- Hardened Hugging Face Spaces (`spaces/app.py`) with isolated per-request temporary workspaces, TTL pruning (`prune_stale_temp_dirs`), and `atexit` cleanup.
+
+### Fixed
+- Fixed ArcGIS scale bar checkerboard fill alternation, class ID `>= 255` and out-of-schema prediction guards, `--nodata-value` masking across non-categorical optical inference, `export_band_subset` / `stack_band_folder` nodata and reprojection handling, `lulc wizard` model casing, and sparse continuous integer raster detection.
+
 ## [0.3.1] - 2026-11-27
 
 ### Added

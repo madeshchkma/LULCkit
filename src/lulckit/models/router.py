@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from lulckit.models.base import BaseLULCModel, ClassSpec
+from lulckit.models.base import NODATA_VALUE, BaseLULCModel, ClassSpec
 
 if TYPE_CHECKING:
     from lulckit.inspect import TiffProfile
@@ -191,6 +191,13 @@ def select_model(
                         cmap_dict = src.colormap(target_band)
                     except ValueError:
                         cmap_dict = None
+
+        if NODATA_VALUE in profile.unique_values and nodata_value != NODATA_VALUE:
+            warnings_out.append(
+                f"Categorical input contains value {NODATA_VALUE} (reserved as output nodata); "
+                f"class IDs were remapped into [0..{NODATA_VALUE - 1}]. "
+                f"Pass --nodata-value {NODATA_VALUE} if {NODATA_VALUE} represents nodata."
+            )
 
         model = CategoricalPassThroughModel(
             unique_values=profile.unique_values,

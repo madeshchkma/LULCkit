@@ -560,9 +560,11 @@ def draw_scale_bar(
             (x0 + 4.0 * major_d, 1.0 * major_d, False),
         ]
         half_h = bh * 0.5
-        for sx, sw, _is_dark in segments:
-            ax.add_patch(Rectangle((sx, yb + half_h), sw, half_h, facecolor="#FFFFFF", edgecolor="#111111", linewidth=0.8, zorder=6))
-            ax.add_patch(Rectangle((sx, yb), sw, half_h, facecolor="#FFFFFF", edgecolor="#111111", linewidth=0.8, zorder=6))
+        for sx, sw, is_dark in segments:
+            top_fc = "#111111" if is_dark else "#FFFFFF"
+            bot_fc = "#FFFFFF" if is_dark else "#111111"
+            ax.add_patch(Rectangle((sx, yb + half_h), sw, half_h, facecolor=top_fc, edgecolor="#111111", linewidth=0.8, zorder=6))
+            ax.add_patch(Rectangle((sx, yb), sw, half_h, facecolor=bot_fc, edgecolor="#111111", linewidth=0.8, zorder=6))
 
         tick_specs = [
             (x0, _fmt_scale_num(major_m / div)),
@@ -623,9 +625,15 @@ def _read_colorized_lulc(
 
     lut = np.empty((256, 3), dtype=np.uint8)
     lut[:, 0], lut[:, 1], lut[:, 2] = nodata_rgb
+    known_ids: set[int] = set()
     for cls in model.classes:
-        if 0 <= cls.id < 255:
+        if 0 <= cls.id < 256:
             lut[cls.id] = cls.color
+            known_ids.add(int(cls.id))
+    for cid in np.unique(lulc_arr).tolist():
+        cid_int = int(cid)
+        if 0 <= cid_int < NODATA_VALUE and cid_int not in known_ids:
+            lut[cid_int] = resolve_palette_color("default", cid_int)
     return lulc_arr, lut[lulc_arr]
 
 

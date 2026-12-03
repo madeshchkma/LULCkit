@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +44,69 @@ from lulckit.cli import (  # noqa: E402
 from lulckit.inspect import inspect_tiff  # noqa: E402
 
 
+_TEMP_PREFIX = "lulckit_"
+_TEMP_TTL_SECONDS = float(os.environ.get("LULCKIT_SPACE_TEMP_TTL_SECONDS", "3600"))
+_TEMP_LOCK = threading.Lock()
+_TRACKED_DIRS: dict[Path, float] = {}
+
+
+def prune_stale_temp_dirs(
+    max_age_seconds: float | None = None,
+    base_dir: Path | None = None,
+) -> int:
+    """Remove expired ``lulckit_*`` temporary directories older than ``max_age_seconds``."""
+    ttl = _TEMP_TTL_SECONDS if max_age_seconds is None else float(max_age_seconds)
+    cutoff = time.time() - max(0.0, ttl)
+    root = base_dir if base_dir is not None else Path(tempfile.gettempdir())
+    pruned = 0
+
+    with _TEMP_LOCK:
+        candidates: set[Path] = set()
+        if root.is_dir():
+            for entry in root.iterdir():
+                if entry.is_dir() and entry.name.startswith(_TEMP_PREFIX):
+                    candidates.add(entry)
+        if base_dir is None:
+            candidates.update(_TRACKED_DIRS.keys())
+
+        for d in candidates:
+            try:
+                mtime = d.stat().st_mtime if d.exists() else _TRACKED_DIRS.get(d, 0.0)
+            except OSError:
+                mtime = _TRACKED_DIRS.get(d, 0.0)
+            if mtime <= cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+                _TRACKED_DIRS.pop(d, None)
+                pruned += 1
+    return pruned
+
+
+def _create_request_workdir(tag: str, base_dir: Path | None = None) -> Path:
+    prune_stale_temp_dirs(base_dir=base_dir)
+    root = str(base_dir) if base_dir is not None else None
+    work_dir = Path(tempfile.mkdtemp(prefix=f"{_TEMP_PREFIX}{tag}_", dir=root))
+    with _TEMP_LOCK:
+        _TRACKED_DIRS[work_dir] = time.time()
+    return work_dir
+
+
+def _remove_workdir(work_dir: Path) -> None:
+    shutil.rmtree(work_dir, ignore_errors=True)
+    with _TEMP_LOCK:
+        _TRACKED_DIRS.pop(work_dir, None)
+
+
+def _cleanup_tracked_temp_dirs() -> None:
+    with _TEMP_LOCK:
+        dirs = list(_TRACKED_DIRS.keys())
+        _TRACKED_DIRS.clear()
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_tracked_temp_dirs)
+
+
 def _normalize_file_path(file_input: Any) -> Path:
     if file_input is None:
         raise ValueError("Please upload a .tif, .tiff, .vrt, or .jp2 raster file.")
@@ -54,7 +122,11 @@ def _normalize_file_path(file_input: Any) -> Path:
 def run_inspect_space(file_input: Any) -> tuple[str, dict[str, Any]]:
     """Inspect uploaded GeoTIFF and return formatted summary + full JSON profile."""
     tiff_path = _normalize_file_path(file_input)
-    profile = inspect_tiff(tiff_path)
+    work_dir = _create_request_workdir("inspect")
+    try:
+        profile = inspect_tiff(tiff_path)
+    finally:
+        _remove_workdir(work_dir)
     payload = profile.to_dict()
     epsg = f"EPSG:{profile.crs_epsg} ({profile.crs_name})" if profile.crs_epsg else (profile.crs_name or "Unreferenced")
     gsd = f"{profile.gsd_meters[0]:.3f} × {profile.gsd_meters[1]:.3f} m/px" if profile.gsd_meters else "N/A"
@@ -96,38 +168,42 @@ def run_map_space(
 ) -> tuple[str | None, str | None, str | None, str | None, str | None, list[list[Any]], dict[str, Any]]:
     """Run LULCkit full map pipeline and return preview, files, table rows, and JSON report."""
     tiff_path = _normalize_file_path(file_input)
-    work_dir = Path(tempfile.mkdtemp(prefix="lulckit_space_"))
+    work_dir = _create_request_workdir("space")
 
-    nd_val: int | None = int(nodata_value.strip()) if nodata_value and nodata_value.strip() else None
-    labels_map = _parse_class_labels(class_labels.strip() or None)
-    colors_map = _parse_class_colors(class_colors.strip() or None)
-    rgb_list = _parse_band_list(rgb_bands.strip() or None, 3, "rgb_bands")
+    try:
+        nd_val: int | None = int(nodata_value.strip()) if nodata_value and nodata_value.strip() else None
+        labels_map = _parse_class_labels(class_labels.strip() or None)
+        colors_map = _parse_class_colors(class_colors.strip() or None)
+        rgb_list = _parse_band_list(rgb_bands.strip() or None, 3, "rgb_bands")
 
-    report = _execute_map(
-        tiff_path,
-        output_dir=work_dir,
-        title=title.strip() or None,
-        model=model.strip() or "auto",
-        hf_model=hf_model.strip() or None,
-        device="auto",
-        rgb_list=rgb_list,
-        palette=palette.strip() or "default",
-        labels_map=labels_map,
-        colors_map=colors_map,
-        nodata_value=nd_val,
-        arrow_style=arrow_style,
-        scalebar_style=scalebar_style,
-        grid=bool(show_grid),
-        page_size=page_size,
-        orientation=orientation,
-        map_format="png",
-        dpi=200,
-        html=bool(export_html),
-        vector=bool(export_vector),
-        tta=bool(tta),
-        sieve_size=max(0, int(sieve_size or 0)),
-        print_summary=False,
-    )
+        report = _execute_map(
+            tiff_path,
+            output_dir=work_dir,
+            title=title.strip() or None,
+            model=model.strip() or "auto",
+            hf_model=hf_model.strip() or None,
+            device="auto",
+            rgb_list=rgb_list,
+            palette=palette.strip() or "default",
+            labels_map=labels_map,
+            colors_map=colors_map,
+            nodata_value=nd_val,
+            arrow_style=arrow_style,
+            scalebar_style=scalebar_style,
+            grid=bool(show_grid),
+            page_size=page_size,
+            orientation=orientation,
+            map_format="png",
+            dpi=200,
+            html=bool(export_html),
+            vector=bool(export_vector),
+            tta=bool(tta),
+            sieve_size=max(0, int(sieve_size or 0)),
+            print_summary=False,
+        )
+    except Exception:
+        _remove_workdir(work_dir)
+        raise
 
     out_files = report.get("output_files", {})
     rows = [
@@ -168,79 +244,83 @@ def run_bands_space(
     """Run LULCkit bands/index/COG export in a temporary folder."""
     tiff_path = _normalize_file_path(file_input)
     profile = inspect_tiff(tiff_path)
-    work_dir = Path(tempfile.mkdtemp(prefix="lulckit_bands_"))
+    work_dir = _create_request_workdir("bands")
     stem = tiff_path.stem
     out_tif = work_dir / f"{stem}_band_out.tif"
     out_png = work_dir / f"{stem}_band_preview.png"
 
-    if mode == "Spectral Index":
-        stats = export_spectral_index(
-            input_path=tiff_path,
-            profile=profile,
-            index_name=index_name,
-            output_tif=out_tif,
-            output_preview=out_png,
-            cmap_name=cmap_name if cmap_name != "auto" else None,
-            title=title.strip() or None,
-            page_size=page_size,
-            dpi=200,
-        )
-        msg = (
-            f"Computed **{index_name.upper()}**: `min={stats['min']}`, `max={stats['max']}`, "
-            f"`mean={stats['mean']}`, `std={stats['std']}` ({stats['valid_pixels']:,} valid pixels)"
-        )
-        return str(out_png), str(out_tif), msg
+    try:
+        if mode == "Spectral Index":
+            stats = export_spectral_index(
+                input_path=tiff_path,
+                profile=profile,
+                index_name=index_name,
+                output_tif=out_tif,
+                output_preview=out_png,
+                cmap_name=cmap_name if cmap_name != "auto" else None,
+                title=title.strip() or None,
+                page_size=page_size,
+                dpi=200,
+            )
+            msg = (
+                f"Computed **{index_name.upper()}**: `min={stats['min']}`, `max={stats['max']}`, "
+                f"`mean={stats['mean']}`, `std={stats['std']}` ({stats['valid_pixels']:,} valid pixels)"
+            )
+            return str(out_png), str(out_tif), msg
 
-    if mode == "Multi-Band Subset COG":
-        raw_tok = rgb_bands.strip()
-        chosen = [int(t.strip()) for t in raw_tok.split(",") if t.strip()] if raw_tok else None
-        info = export_band_subset(tiff_path, profile, chosen, out_tif, cog=True)
-        msg = (
-            f"Exported **{info['band_count']}-band COG** (`bands={info['bands']}`, "
-            f"`dtype={info['dtype']}`) with `CENTRAL_WAVELENGTH_UM` metadata."
-        )
-        return None, str(out_tif), msg
+        if mode == "Multi-Band Subset COG":
+            raw_tok = rgb_bands.strip()
+            chosen = [int(t.strip()) for t in raw_tok.split(",") if t.strip()] if raw_tok else None
+            info = export_band_subset(tiff_path, profile, chosen, out_tif, cog=True)
+            msg = (
+                f"Exported **{info['band_count']}-band COG** (`bands={info['bands']}`, "
+                f"`dtype={info['dtype']}`) with `CENTRAL_WAVELENGTH_UM` metadata."
+            )
+            return None, str(out_tif), msg
 
-    if mode == "Visual 8-bit RGB COG":
-        raw_tok = rgb_bands.strip()
-        if raw_tok:
-            chosen = _parse_band_list(raw_tok, 3, "rgb_bands") or [1, 2, 3]
+        if mode == "Visual 8-bit RGB COG":
+            raw_tok = rgb_bands.strip()
+            if raw_tok:
+                chosen = _parse_band_list(raw_tok, 3, "rgb_bands") or [1, 2, 3]
+            else:
+                chosen, _ = resolve_composite_bands(profile, composite_name)
+            info = export_visual_rgb_cog(tiff_path, profile, chosen, out_tif, cog=True)
+            export_band_view(
+                input_path=tiff_path,
+                profile=profile,
+                band_indices=chosen,
+                output_preview=out_png,
+                title=title.strip() or f"{profile.file_name} — Visual RGB {chosen}",
+                page_size=page_size,
+                dpi=200,
+            )
+            msg = f"Exported **8-bit visual RGBA COG** (`bands={info['bands']}`)."
+            return str(out_png), str(out_tif), msg
+
+        if mode == "Optical Composite":
+            chosen, tag = resolve_composite_bands(profile, composite_name)
+        elif mode == "Custom 3-Band RGB":
+            chosen = _parse_band_list(rgb_bands, 3, "rgb_bands") or [1, 2, 3]
+            tag = f"RGB {chosen}"
         else:
-            chosen, _ = resolve_composite_bands(profile, composite_name)
-        info = export_visual_rgb_cog(tiff_path, profile, chosen, out_tif, cog=True)
+            chosen = [int(single_band)]
+            tag = f"Band {single_band}"
+
         export_band_view(
             input_path=tiff_path,
             profile=profile,
             band_indices=chosen,
+            output_tif=out_tif,
             output_preview=out_png,
-            title=title.strip() or f"{profile.file_name} — Visual RGB {chosen}",
+            cmap_name=cmap_name if cmap_name != "auto" else "viridis",
+            title=title.strip() or f"{profile.file_name} — {tag}",
             page_size=page_size,
             dpi=200,
         )
-        msg = f"Exported **8-bit visual RGBA COG** (`bands={info['bands']}`)."
-        return str(out_png), str(out_tif), msg
-
-    if mode == "Optical Composite":
-        chosen, tag = resolve_composite_bands(profile, composite_name)
-    elif mode == "Custom 3-Band RGB":
-        chosen = _parse_band_list(rgb_bands, 3, "rgb_bands") or [1, 2, 3]
-        tag = f"RGB {chosen}"
-    else:
-        chosen = [int(single_band)]
-        tag = f"Band {single_band}"
-
-    export_band_view(
-        input_path=tiff_path,
-        profile=profile,
-        band_indices=chosen,
-        output_tif=out_tif,
-        output_preview=out_png,
-        cmap_name=cmap_name if cmap_name != "auto" else "viridis",
-        title=title.strip() or f"{profile.file_name} — {tag}",
-        page_size=page_size,
-        dpi=200,
-    )
-    return str(out_png), str(out_tif), f"Exported **{tag}** (`bands={chosen}`) successfully."
+        return str(out_png), str(out_tif), f"Exported **{tag}** (`bands={chosen}`) successfully."
+    except Exception:
+        _remove_workdir(work_dir)
+        raise
 
 
 @_gpu

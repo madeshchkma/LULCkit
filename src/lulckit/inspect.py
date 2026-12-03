@@ -33,6 +33,18 @@ _S2_CANONICAL_MAPS: dict[int, tuple[list[int], list[int], dict[str, int]]] = {
 }
 
 _INT_DTYPES = frozenset({"uint8", "int8", "uint16", "int16", "uint32", "int32"})
+_CATEGORICAL_DTYPES = frozenset({"uint8", "uint16", "int16"})
+_CONTINUOUS_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(dem|dtm|dsm|elev|elevation|srtm|aster|alos|slope|aspect|hillshade|"
+    r"curvature|chm|height|depth|bathymetry|sar|sigma0|gamma0|thermal|lst|temp|temperature|"
+    r"precip|rainfall|ndvi|ndwi|ndbi|evi|savi|radiance|reflectance)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_CATEGORICAL_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(lulc|class|classes|landcover|land_cover|worldcover|crop|mask|"
+    r"label|labels|segment|thematic|nlcd|corine|scl|category|categories)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
 _TAG_NAMESPACES = ("IMAGE_STRUCTURE", "EXIF", "DERIVED_SUBDATASETS", "RPC", "GEOLOCATION")
 
 
@@ -175,6 +187,45 @@ def _detect_spectral_roles(non_alpha: list[BandInfo]) -> dict[str, int]:
     return roles
 
 
+def _is_likely_categorical(
+    path: Path,
+    band: BandInfo,
+    tags: dict[str, str],
+    unique_values: list[int] | None,
+    embedded_colormap: bool,
+) -> bool:
+    """Return True if a single-band integer raster looks like a discrete categorical map."""
+    if not unique_values or len(unique_values) > 32:
+        return False
+    if embedded_colormap or band.colorinterp == "palette" or "lulc_classes_json" in tags:
+        return True
+
+    meta_parts = [path.stem]
+    if band.description:
+        meta_parts.append(band.description)
+    meta_parts.extend(f"{k} {v}" for k, v in tags.items())
+    meta_parts.extend(f"{k} {v}" for k, v in band.tags.items())
+    meta_text = " ".join(meta_parts)
+
+    has_cat_hint = bool(_CATEGORICAL_HINT_RE.search(meta_text))
+    has_cont_hint = bool(_CONTINUOUS_HINT_RE.search(meta_text))
+    if has_cont_hint and not has_cat_hint:
+        return False
+    if band.dtype not in _CATEGORICAL_DTYPES:
+        return has_cat_hint
+
+    min_v, max_v = unique_values[0], unique_values[-1]
+    if min_v < 0:
+        return False
+    if len(unique_values) == 1:
+        return has_cat_hint
+    if min_v > 100 and (max_v - min_v) <= 2 * len(unique_values) and not has_cat_hint:
+        return False
+    if len(unique_values) > 16 and (max_v - min_v + 1) == len(unique_values) and not has_cat_hint:
+        return False
+    return True
+
+
 def _fingerprint_raster(
     path: Path,
     bands: list[BandInfo],
@@ -182,6 +233,7 @@ def _fingerprint_raster(
     gsd_meters: list[float] | None,
     tags: dict[str, str],
     unique_values: list[int] | None = None,
+    embedded_colormap: bool = False,
 ) -> tuple[int | None, list[int], str, str | None, list[int] | None, list[int] | None, dict[str, int], list[str]]:
     notes: list[str] = []
     alpha_indices = [
@@ -273,7 +325,8 @@ def _fingerprint_raster(
 
     # 3. Single-band categorical vs unsupported 1-band or 2-band rasters
     if len(non_alpha) == 1:
-        if unique_values is not None and 1 <= len(unique_values) <= 32:
+        if _is_likely_categorical(path, non_alpha[0], tags, unique_values, embedded_colormap):
+            assert unique_values is not None
             vals_str = ", ".join(str(v) for v in unique_values)
             notes.append(
                 f"Detected pre-classified discrete categorical raster (values: [{vals_str}]). "
@@ -432,7 +485,11 @@ def inspect_tiff(path: str | Path) -> TiffProfile:
             valid_pixel_ratio = round(float(np.mean(overall_valid_mask)), 6) if overall_valid_mask.size else 0.0
 
             row_areas = compute_row_pixel_areas_m2(crs, src.transform, height, width) if is_georef else None
-            total_area_m2 = float(np.sum(row_areas) * width) if row_areas is not None else None
+            total_area_m2 = (
+                (float(np.sum(row_areas)) if row_areas.ndim == 2 else float(np.sum(row_areas) * width))
+                if row_areas is not None
+                else None
+            )
             valid_area_m2 = (
                 float(total_area_m2 * valid_pixel_ratio)
                 if total_area_m2 is not None
@@ -520,7 +577,13 @@ def inspect_tiff(path: str | Path) -> TiffProfile:
         spectral_band_map,
         fp_warnings,
     ) = _fingerprint_raster(
-        tiff_path, bands, is_georef, gsd_meters, root_tags, unique_values=unique_values
+        tiff_path,
+        bands,
+        is_georef,
+        gsd_meters,
+        root_tags,
+        unique_values=unique_values,
+        embedded_colormap=embedded_colormap,
     )
 
     return TiffProfile(

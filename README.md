@@ -149,17 +149,24 @@ Explore the full guide and sample outputs in [`examples/bogura_boro_2026/README.
 | `lulc inspect <tif>` | Full TIFF/GeoTIFF metadata, CRS, GSD, band stats, tags | `lulc inspect scene.tif --json` |
 | `lulc bands <tif>` | Inspect bands, export custom RGB/single bands, compute indices | `lulc bands s2.tif --index ndvi -o ndvi.tif --preview-out ndvi.png` |
 | `lulc clip <tif> <geojson>` | Clip GeoTIFF to a GeoJSON polygon boundary | `lulc clip scene.tif district.geojson -o clipped.tif` |
-| `lulc map <tif>` | Classify or style any TIFF into GIS-ready LULC map + reports | `lulc map scene.tif -o ./out --page-size a4 --html` |
-| `lulc batch <dir>` | Process a directory of `.tif`/`.tiff` files | `lulc batch ./tifs -o ./out --model rgb-fast` |
-| `lulc wizard [tif]` | Guided interactive CLI setup + command generator | `lulc wizard` |
+| `lulc diff <t1.tif> <t2.tif>` | Multi-temporal change detection & transition matrix | `lulc diff 2020.tif 2025.tif -o ./diff --html` |
+| `lulc stats <tif> <zones.geojson>` | O(1)-RAM zonal LULC statistics per polygon | `lulc stats lulc.tif zones.geojson -o zonal.csv --zone-field name` |
+| `lulc map <tif>` | Classify or style any TIFF into GIS-ready LULC map + reports | `lulc map scene.tif -o ./out --config recipe.toml --simplify 0.0001` |
+| `lulc batch <dir>` | Process a directory of `.tif`/`.tiff` files | `lulc batch ./tifs -o ./out --model rgb-fast --tta --sieve-size 8` |
+| `lulc wizard [tif]` | Guided interactive CLI setup + `.toml` recipe export | `lulc wizard` |
 | `lulc models` | Show pretrained & pass-through models and local cache status | `lulc models` |
 | `lulc styles` | List palettes, composites, indices, north arrows, scale bars, page sizes | `lulc styles` |
+| `lulc doctor` | Check geospatial libraries, GPU/MPS acceleration, cache, and plugin status | `lulc doctor --json` |
 
 ### Common Workflows
 
 ```bash
+# Check installed GIS/ML versions, CUDA/MPS availability, cache, and plugin status
+lulc --version --json
+lulc doctor
+
 # Multiband false-color infrared composite & custom 3-band visualization
-lulc bands sentinel2.tif --composite false-color-nir -o cir_map.png
+lulc bands sentinel2.tif --composite false-color-nir --arrow-pos bottom-left -o cir_map.png
 lulc bands sentinel2.tif --rgb-bands 8,4,3 --page-size a4 -o custom_rgb.png
 lulc bands sentinel2.tif --band 7 --palette viridis -o band7.png
 
@@ -174,8 +181,8 @@ lulc map classified.tif -o ./out/ \
   --page-size a4 --arrow-style compass --scalebar-style arcgis \
   --map-format pdf --html
 
-# High-res RGB GeoTIFF with fast CPU model, TTA, speckle sieve, QGIS .qml/.sld, & GeoJSON
-lulc map drone_rgb.tif -o ./out/ --model rgb-fast --palette esa-worldcover --tta --sieve-size 16 --qml --sld --vector --save-confidence
+# High-res RGB GeoTIFF with fast CPU model, TTA, speckle sieve, QGIS .qml/.sld, & simplified GeoJSON
+lulc map drone_rgb.tif -o ./out/ --model rgb-fast --palette esa-worldcover --tta --sieve-size 16 --qml --sld --vector --simplify 0.0001 --save-confidence
 ```
 
 ---

@@ -24,63 +24,19 @@ from lulckit.cartography import (
     draw_scale_bar,
     resolve_page_figsize,
 )
-from lulckit.geo import decimated_shape, normalize_rgb_to_uint8
+from lulckit.geo import (
+    SPECTRAL_INDICES,
+    compute_index_array,
+    decimated_shape,
+    infer_reflectance_divisor,
+    list_spectral_indices as list_spectral_indices,
+    normalize_rgb_to_uint8,
+)
+
+_compute_index_array = compute_index_array
 
 if TYPE_CHECKING:
     from lulckit.inspect import TiffProfile
-
-
-SPECTRAL_INDICES: dict[str, dict[str, Any]] = {
-    "ndvi": {
-        "roles": ("nir", "red"),
-        "formula": "(NIR - Red) / (NIR + Red)",
-        "cmap": "RdYlGn",
-        "range": (-1.0, 1.0),
-        "description": "Normalized Difference Vegetation Index",
-    },
-    "ndwi": {
-        "roles": ("green", "nir"),
-        "formula": "(Green - NIR) / (Green + NIR)",
-        "cmap": "RdBu",
-        "range": (-1.0, 1.0),
-        "description": "Normalized Difference Water Index (McFeeters)",
-    },
-    "ndbi": {
-        "roles": ("swir1", "nir"),
-        "formula": "(SWIR1 - NIR) / (SWIR1 + NIR)",
-        "cmap": "RdYlBu_r",
-        "range": (-1.0, 1.0),
-        "description": "Normalized Difference Built-up Index",
-    },
-    "savi": {
-        "roles": ("nir", "red"),
-        "formula": "1.5 * (NIR - Red) / (NIR + Red + 0.5)",
-        "cmap": "RdYlGn",
-        "range": (-1.0, 1.0),
-        "description": "Soil-Adjusted Vegetation Index (L=0.5)",
-    },
-    "evi": {
-        "roles": ("nir", "red", "blue"),
-        "formula": "2.5 * (NIR - Red) / (NIR + 6*Red - 7.5*Blue + 1.0)",
-        "cmap": "RdYlGn",
-        "range": (-1.0, 1.0),
-        "description": "Enhanced Vegetation Index",
-    },
-    "nbr": {
-        "roles": ("nir", "swir2"),
-        "formula": "(NIR - SWIR2) / (NIR + SWIR2)",
-        "cmap": "RdYlGn",
-        "range": (-1.0, 1.0),
-        "description": "Normalized Burn Ratio",
-    },
-    "mndwi": {
-        "roles": ("green", "swir1"),
-        "formula": "(Green - SWIR1) / (Green + SWIR1)",
-        "cmap": "RdBu",
-        "range": (-1.0, 1.0),
-        "description": "Modified Normalized Difference Water Index (Xu)",
-    },
-}
 
 BAND_WAVELENGTH_UM: dict[str, float] = {
     "b1": 0.443,
@@ -156,19 +112,6 @@ def _build_raster_overviews(dst: Any, width: int, height: int, resampling: Resam
     dst.update_tags(ns="rio_overview", resampling=resampling.name)
 
 
-def list_spectral_indices() -> list[dict[str, str]]:
-    """Return supported spectral indices and formulas for `lulc styles`."""
-    return [
-        {
-            "name": k,
-            "bands": ", ".join(v["roles"]),
-            "formula": v["formula"],
-            "description": v["description"],
-        }
-        for k, v in SPECTRAL_INDICES.items()
-    ]
-
-
 def _reflectance_divisor(profile: TiffProfile, band_indices: list[int]) -> float:
     """Return scale divisor to bring DN/TOA reflectance into [0..1] for SAVI/EVI."""
     p98_vals = [
@@ -176,54 +119,8 @@ def _reflectance_divisor(profile: TiffProfile, band_indices: list[int]) -> float
         for b in band_indices
         if profile.bands[b - 1].p98 is not None
     ]
-    max_p98 = max(p98_vals) if p98_vals else 1.0
-    if max_p98 <= 2.0:
-        return 1.0
     dtypes = {profile.bands[b - 1].dtype for b in band_indices}
-    if dtypes == {"uint8"} or max_p98 <= 255.0:
-        return 255.0
-    return 10000.0
-
-
-def _compute_index_array(
-    index_key: str,
-    bands_dict: dict[str, np.ndarray],
-    valid_mask: np.ndarray,
-    refl_div: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute clipped float32 spectral index and boolean valid mask."""
-    if index_key == "ndvi":
-        a, b = bands_dict["nir"], bands_dict["red"]
-        num, den = a - b, a + b
-    elif index_key == "ndwi":
-        a, b = bands_dict["green"], bands_dict["nir"]
-        num, den = a - b, a + b
-    elif index_key == "mndwi":
-        a, b = bands_dict["green"], bands_dict["swir1"]
-        num, den = a - b, a + b
-    elif index_key == "ndbi":
-        a, b = bands_dict["swir1"], bands_dict["nir"]
-        num, den = a - b, a + b
-    elif index_key == "nbr":
-        a, b = bands_dict["nir"], bands_dict["swir2"]
-        num, den = a - b, a + b
-    elif index_key == "savi":
-        nir = bands_dict["nir"] / refl_div
-        red = bands_dict["red"] / refl_div
-        num, den = 1.5 * (nir - red), nir + red + 0.5
-    elif index_key == "evi":
-        nir = bands_dict["nir"] / refl_div
-        red = bands_dict["red"] / refl_div
-        blue = bands_dict["blue"] / refl_div
-        num, den = 2.5 * (nir - red), nir + 6.0 * red - 7.5 * blue + 1.0
-    else:
-        raise ValueError(f"Unsupported spectral index: {index_key}")
-
-    good = valid_mask & np.isfinite(num) & np.isfinite(den) & (np.abs(den) > 1e-6)
-    out = np.full(num.shape, -9999.0, dtype=np.float32)
-    if np.any(good):
-        out[good] = np.clip(num[good] / den[good], -1.0, 1.0).astype(np.float32)
-    return out, good
+    return infer_reflectance_divisor(p98_vals, dtypes)
 
 
 def _render_array_print_map(
@@ -239,6 +136,7 @@ def _render_array_print_map(
     page_size: str = "a4",
     orientation: str = "auto",
     arrow_style: str = "compass",
+    arrow_pos: str = "top-right",
     scalebar_style: str = "arcgis",
     show_grid: bool = True,
     dpi: int = 300,
@@ -367,7 +265,7 @@ def _render_array_print_map(
     draw_north_arrow(
         ax,
         style=arrow_style,
-        pos="top-right",
+        pos=arrow_pos,
         box_w_frac=min(0.24, arrow_in / (ax_w * fig_w)),
         box_h_frac=min(0.24, arrow_in / (ax_h * fig_h)),
         font_scale=font_scale,
@@ -406,6 +304,7 @@ def export_spectral_index(
     page_size: str = "a4",
     orientation: str = "auto",
     arrow_style: str = "compass",
+    arrow_pos: str = "top-right",
     scalebar_style: str = "arcgis",
     show_grid: bool = True,
     dpi: int = 300,
@@ -526,6 +425,7 @@ def export_spectral_index(
             page_size=page_size,
             orientation=orientation,
             arrow_style=arrow_style,
+            arrow_pos=arrow_pos,
             scalebar_style=scalebar_style,
             show_grid=show_grid,
             dpi=dpi,
@@ -577,6 +477,7 @@ def export_band_view(
     page_size: str = "a4",
     orientation: str = "auto",
     arrow_style: str = "compass",
+    arrow_pos: str = "top-right",
     scalebar_style: str = "arcgis",
     show_grid: bool = True,
     dpi: int = 300,
@@ -653,6 +554,7 @@ def export_band_view(
                         page_size=page_size,
                         orientation=orientation,
                         arrow_style=arrow_style,
+                        arrow_pos=arrow_pos,
                         scalebar_style=scalebar_style,
                         show_grid=show_grid,
                         dpi=dpi,
@@ -680,6 +582,7 @@ def export_band_view(
                         page_size=page_size,
                         orientation=orientation,
                         arrow_style=arrow_style,
+                        arrow_pos=arrow_pos,
                         scalebar_style=scalebar_style,
                         show_grid=show_grid,
                         dpi=dpi,
@@ -783,6 +686,22 @@ def _resolve_band_selection(profile: TiffProfile, band_indices: list[int] | None
     return list(band_indices)
 
 
+def _nodata_equal(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, (float, np.floating)) and math.isnan(float(a)):
+        return isinstance(b, (float, np.floating)) and math.isnan(float(b))
+    if isinstance(b, (float, np.floating)) and math.isnan(float(b)):
+        return False
+    return bool(a == b)
+
+
+def _nodata_mask(arr: np.ndarray, nd: Any) -> np.ndarray:
+    if isinstance(nd, (float, np.floating)) and math.isnan(float(nd)):
+        return np.isnan(arr)
+    return arr == nd
+
+
 def export_band_subset(
     input_path: str | Path,
     profile: TiffProfile,
@@ -802,6 +721,35 @@ def export_band_subset(
         with rasterio.open(input_path) as src:
             dtypes = {src.dtypes[b - 1] for b in selected}
             out_dtype = next(iter(dtypes)) if len(dtypes) == 1 else "float32"
+            band_nodatas = [src.nodatavals[b - 1] for b in selected]
+            same_nodata = all(_nodata_equal(nd, band_nodatas[0]) for nd in band_nodatas)
+
+            remap_nodata = False
+            out_nodata: float | int | None = None
+            if same_nodata:
+                nd0 = band_nodatas[0]
+                if nd0 is not None:
+                    if out_dtype == "float32":
+                        if isinstance(nd0, (float, np.floating)) and math.isnan(float(nd0)):
+                            out_nodata = float("nan")
+                        else:
+                            with np.errstate(over="ignore", invalid="ignore"):
+                                f32 = np.float32(nd0)
+                            if not np.isfinite(f32):
+                                out_nodata = float("nan")
+                                remap_nodata = True
+                            else:
+                                out_nodata = float(f32)
+                                if float(f32) != float(nd0):
+                                    remap_nodata = True
+                    else:
+                        out_nodata = nd0
+            else:
+                if "float" not in out_dtype:
+                    out_dtype = "float32"
+                out_nodata = float("nan")
+                remap_nodata = True
+
             out_meta: dict[str, Any] = {
                 "driver": "GTiff",
                 "height": src.height,
@@ -811,8 +759,8 @@ def export_band_subset(
                 "compress": "deflate",
                 **_cog_tile_kwargs(src.width, src.height, cog=cog),
             }
-            if src.nodatavals[selected[0] - 1] is not None:
-                out_meta["nodata"] = src.nodatavals[selected[0] - 1]
+            if out_nodata is not None:
+                out_meta["nodata"] = out_nodata
             if src.crs is not None:
                 out_meta["crs"] = src.crs
                 out_meta["transform"] = src.transform
@@ -833,9 +781,18 @@ def export_band_subset(
                     for col_off in range(0, src.width, step):
                         w = min(step, src.width - col_off)
                         win = Window(col_off, row_off, w, h)
-                        chunk = src.read(selected, window=win)
-                        if chunk.dtype != np.dtype(out_dtype):
-                            chunk = chunk.astype(out_dtype)
+                        if len(dtypes) == 1 and not remap_nodata:
+                            chunk = src.read(selected, window=win)
+                            if chunk.dtype != np.dtype(out_dtype):
+                                chunk = chunk.astype(out_dtype, copy=False)
+                        else:
+                            chunk = np.empty((len(selected), h, w), dtype=out_dtype)
+                            for i, (b, nd) in enumerate(zip(selected, band_nodatas)):
+                                raw_b = src.read(b, window=win)
+                                band_out = raw_b.astype(out_dtype, copy=True)
+                                if remap_nodata and nd is not None:
+                                    band_out[_nodata_mask(raw_b, nd)] = out_nodata
+                                chunk[i] = band_out
                         dst.write(chunk, window=win)
                 if cog:
                     _build_raster_overviews(dst, src.width, src.height, Resampling.average)
@@ -1042,7 +999,8 @@ def stack_band_folder(
     cloud_invalid: np.ndarray | None = None
     if apply_cloud_mask and qa_path is not None:
         with rasterio.open(qa_path) as qa_src:
-            qa_arr = np.zeros((ref_h, ref_w), dtype=qa_src.dtypes[0])
+            qa_fill = qa_src.nodata if qa_src.nodata is not None else 0
+            qa_arr = np.full((ref_h, ref_w), qa_fill, dtype=qa_src.dtypes[0])
             if (
                 qa_src.crs == ref_crs
                 and qa_src.transform == ref_transform
@@ -1056,8 +1014,10 @@ def stack_band_folder(
                     destination=qa_arr,
                     src_transform=qa_src.transform,
                     src_crs=qa_src.crs,
+                    src_nodata=qa_src.nodata,
                     dst_transform=ref_transform,
                     dst_crs=ref_crs,
+                    dst_nodata=qa_src.nodata,
                     resampling=Resampling.nearest,
                 )
         if det_sensor == "sentinel2":
@@ -1067,17 +1027,23 @@ def stack_band_folder(
 
     out_path = Path(output_tif).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    eff_nodata = ref_nodata if ref_nodata is not None else (0 if "int" in ref_dtype else np.nan)
+    has_nodata = (ref_nodata is not None) or bool(apply_cloud_mask)
+    eff_nodata = (
+        ref_nodata
+        if ref_nodata is not None
+        else ((0 if "int" in ref_dtype else np.nan) if apply_cloud_mask else None)
+    )
     out_meta: dict[str, Any] = {
         "driver": "GTiff",
         "height": ref_h,
         "width": ref_w,
         "count": len(order),
         "dtype": ref_dtype,
-        "nodata": eff_nodata,
         "compress": "deflate",
         **_cog_tile_kwargs(ref_w, ref_h, cog=cog),
     }
+    if has_nodata and eff_nodata is not None:
+        out_meta["nodata"] = eff_nodata
     if ref_crs is not None:
         out_meta["crs"] = ref_crs
         out_meta["transform"] = ref_transform
@@ -1088,25 +1054,32 @@ def stack_band_folder(
             dst.set_band_description(idx, code)
             _tag_band_wavelength(dst, idx, code)
             with rasterio.open(band_files[code]) as b_src:
-                arr = np.zeros((ref_h, ref_w), dtype=ref_dtype)
+                dst_nd = eff_nodata if eff_nodata is not None else b_src.nodata
+                fill_val = dst_nd if dst_nd is not None else 0
+                arr = np.full((ref_h, ref_w), fill_val, dtype=ref_dtype)
                 if (
                     b_src.crs == ref_crs
                     and b_src.transform == ref_transform
                     and b_src.width == ref_w
                     and b_src.height == ref_h
                 ):
-                    arr = b_src.read(1).astype(ref_dtype, copy=False)
+                    raw_b = b_src.read(1)
+                    arr = raw_b.astype(ref_dtype, copy=True)
+                    if eff_nodata is not None and b_src.nodata is not None and not _nodata_equal(b_src.nodata, eff_nodata):
+                        arr[_nodata_mask(raw_b, b_src.nodata)] = eff_nodata
                 else:
                     reproject(
                         source=rasterio.band(b_src, 1),
                         destination=arr,
                         src_transform=b_src.transform,
                         src_crs=b_src.crs,
+                        src_nodata=b_src.nodata,
                         dst_transform=ref_transform,
                         dst_crs=ref_crs,
+                        dst_nodata=dst_nd,
                         resampling=Resampling.bilinear,
                     )
-                if cloud_invalid is not None:
+                if cloud_invalid is not None and eff_nodata is not None:
                     arr = arr.copy()
                     arr[cloud_invalid] = eff_nodata
                 dst.write(arr, idx)

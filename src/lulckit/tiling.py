@@ -58,6 +58,7 @@ class InferenceStats:
     nodata_pixels: int = 0
     tiles_processed: int = 0
     runtime_seconds: float = 0.0
+    warnings: list[str] = field(default_factory=list)
 
 
 def _build_tile_grid(width: int, height: int, step: int) -> list[tuple[int, int, int, int]]:
@@ -124,12 +125,17 @@ def run_tiled_inference(
     band_dtypes = {profile.bands[b - 1].dtype for b in band_indices}
     src_dtype = next(iter(band_dtypes)) if len(band_dtypes) == 1 else "float32"
 
-    max_class_id = max((c.id for c in model.classes), default=0)
+    known_class_ids = {c.id for c in model.classes if 0 <= c.id < NODATA_VALUE}
+    max_class_id = max(known_class_ids, default=0)
     class_pixels = {c.id: 0 for c in model.classes}
     class_conf_sum = {c.id: 0.0 for c in model.classes}
     class_area_m2: dict[int, float] = {c.id: 0.0 for c in model.classes}
 
-    colormap = {c.id: (c.color[0], c.color[1], c.color[2], 255) for c in model.classes}
+    colormap = {
+        c.id: (c.color[0], c.color[1], c.color[2], 255)
+        for c in model.classes
+        if 0 <= c.id < NODATA_VALUE
+    }
     colormap[NODATA_VALUE] = (0, 0, 0, 0)
     classes_meta = [
         {"id": c.id, "name": c.name, "hex": c.hex, "rgb": list(c.color)}
@@ -186,6 +192,10 @@ def run_tiled_inference(
 
                     valid_total = 0
                     nodata_total = 0
+                    runtime_warnings: list[str] = []
+                    warned_cat_255 = False
+                    warned_oor_pred = False
+                    unexpected_ids: set[int] = set()
 
                     for start in range(0, total_tiles, eff_batch_size):
                         batch_specs = grid[start : start + eff_batch_size]
@@ -244,10 +254,21 @@ def run_tiled_inference(
                             cy0 = row_off - ry0
                             cx0 = col_off - rx0
                             core_raw = arr[:, cy0 : cy0 + core_h, cx0 : cx0 + core_w]
-                            if extra_nodata_value is not None and is_categorical:
-                                valid &= core_raw[0] != extra_nodata_value
+                            if extra_nodata_value is not None:
+                                valid &= np.all(core_raw != extra_nodata_value, axis=0)
                             if np.issubdtype(core_raw.dtype, np.floating):
                                 valid &= np.all(np.isfinite(core_raw), axis=0)
+                            if (
+                                is_categorical
+                                and extra_nodata_value != NODATA_VALUE
+                                and not warned_cat_255
+                                and np.any(core_raw[0][valid] == NODATA_VALUE)
+                            ):
+                                runtime_warnings.append(
+                                    f"Categorical input contains value {NODATA_VALUE} (reserved as output nodata) "
+                                    f"without --nodata-value {NODATA_VALUE}."
+                                )
+                                warned_cat_255 = True
 
                             batch_inputs.append(tile_ready)
                             batch_core_info.append((core_win, valid))
@@ -259,6 +280,25 @@ def run_tiled_inference(
                             core_w = int(core_win.width)
                             core_h = int(core_win.height)
                             row_off = int(core_win.row_off)
+                            col_off = int(core_win.col_off)
+
+                            raw_tile = pred_batch[idx]
+                            core_raw_pred = raw_tile[
+                                eff_overlap : eff_overlap + core_h, eff_overlap : eff_overlap + core_w
+                            ]
+                            oor_core = valid & ((core_raw_pred < 0) | (core_raw_pred >= NODATA_VALUE))
+                            if np.any(oor_core):
+                                valid = valid & ~oor_core
+                                if not warned_oor_pred:
+                                    runtime_warnings.append(
+                                        f"Model predicted out-of-range class ID(s) (< 0 or >= {NODATA_VALUE}); "
+                                        f"those pixels were masked as nodata ({NODATA_VALUE})."
+                                    )
+                                    warned_oor_pred = True
+
+                            sanitized_tile = np.where(
+                                (raw_tile < 0) | (raw_tile >= NODATA_VALUE), NODATA_VALUE, raw_tile
+                            ).astype(np.uint8)
 
                             if sieve_size >= 2:
                                 from rasterio.features import sieve
@@ -266,12 +306,12 @@ def run_tiled_inference(
                                 # ponytail: tile-local sieve over overlap halo keeps O(1)-RAM streaming;
                                 # upgrade to full-raster post-pass sieve if multi-tile speckle continuity is required.
                                 pred_tile = sieve(
-                                    np.ascontiguousarray(pred_batch[idx], dtype=np.uint8),
+                                    np.ascontiguousarray(sanitized_tile, dtype=np.uint8),
                                     size=int(sieve_size),
                                     connectivity=4,
                                 )
                             else:
-                                pred_tile = pred_batch[idx]
+                                pred_tile = sanitized_tile
 
                             core_pred = pred_tile[
                                 eff_overlap : eff_overlap + core_h, eff_overlap : eff_overlap + core_w
@@ -304,6 +344,8 @@ def run_tiled_inference(
                                 )
                                 present = np.flatnonzero(counts)
                                 for cid in present.tolist():
+                                    if cid not in known_class_ids:
+                                        unexpected_ids.add(cid)
                                     cnt = int(counts[cid])
                                     class_pixels[cid] = class_pixels.get(cid, 0) + cnt
                                     if conf_sums is not None:
@@ -311,6 +353,13 @@ def run_tiled_inference(
                                     if row_areas_m2 is not None:
                                         if is_projected:
                                             class_area_m2[cid] = class_area_m2.get(cid, 0.0) + cnt * float(row_areas_m2[0])
+                                        elif row_areas_m2.ndim == 2:
+                                            tile_areas = row_areas_m2[
+                                                row_off : row_off + core_h, col_off : col_off + core_w
+                                            ]
+                                            class_area_m2[cid] = class_area_m2.get(cid, 0.0) + float(
+                                                np.sum(tile_areas[valid & (core_pred == cid)])
+                                            )
                                         else:
                                             row_counts = np.count_nonzero(valid & (core_pred == cid), axis=1)
                                             area_slice = float(
@@ -320,6 +369,11 @@ def run_tiled_inference(
 
                         if progress_callback is not None:
                             progress_callback(min(start + len(batch_specs), total_tiles), total_tiles)
+
+                    if unexpected_ids:
+                        runtime_warnings.append(
+                            f"Model predicted unexpected class ID(s) outside model schema: {sorted(unexpected_ids)}."
+                        )
 
                     if max(width, height) > 512:
                         factors = (
@@ -351,4 +405,5 @@ def run_tiled_inference(
         nodata_pixels=nodata_total,
         tiles_processed=total_tiles,
         runtime_seconds=round(time.perf_counter() - t_start, 3),
+        warnings=runtime_warnings,
     )

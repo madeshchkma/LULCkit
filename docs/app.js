@@ -1160,7 +1160,7 @@
     const x0 = xCenter - barPx / 2;
 
     if (style === "arcgis") {
-      // Negative split + 4 main divisions matching CLI ArcGIS bar
+      // Negative split + 4 main divisions matching CLI ArcGIS checkerboard scale bar
       const divs = [0, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0];
       const labels = [
         Math.round((0.2 * totalBarM) / factor),
@@ -1171,13 +1171,18 @@
         Math.round((0.6 * totalBarM) / factor),
         Math.round((0.8 * totalBarM) / factor),
       ];
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(x0, yBase - barH, barPx, barH);
-      ctx.strokeRect(x0, yBase - barH, barPx, barH);
-      ctx.beginPath();
-      ctx.moveTo(x0, yBase - barH / 2);
-      ctx.lineTo(x0 + barPx, yBase - barH / 2);
-      ctx.stroke();
+      const halfH = barH / 2;
+      for (let i = 0; i < divs.length - 1; i++) {
+        const sx = x0 + divs[i] * barPx;
+        const sw = (divs[i + 1] - divs[i]) * barPx;
+        const isDark = i % 2 === 0;
+        ctx.fillStyle = isDark ? "#111827" : "#ffffff";
+        ctx.fillRect(sx, yBase - barH, sw, halfH);
+        ctx.strokeRect(sx, yBase - barH, sw, halfH);
+        ctx.fillStyle = isDark ? "#ffffff" : "#111827";
+        ctx.fillRect(sx, yBase - halfH, sw, halfH);
+        ctx.strokeRect(sx, yBase - halfH, sw, halfH);
+      }
 
       ctx.textAlign = "center";
       ctx.fillStyle = "#111827";

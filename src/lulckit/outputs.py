@@ -8,15 +8,18 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import rasterio
+import shapely
 from pyproj import Geod, Transformer
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.features import shapes
+from rasterio.warp import transform_bounds
+from rasterio.windows import Window
 from shapely.geometry import mapping, shape
-from shapely.ops import transform as shapely_transform
 
 from lulckit import __version__
-from lulckit.cartography import render_print_map
+from lulckit.cartography import render_print_map, resolve_palette_color
 from lulckit.inspect import TiffProfile
 from lulckit.models.base import NODATA_VALUE, BaseLULCModel, ClassSpec
 from lulckit.tiling import InferenceStats
@@ -54,7 +57,19 @@ def build_report(
     dominant_px = -1
 
     has_conf = bool(getattr(model, "has_confidence", True))
-    for cls in model.classes:
+    known_ids = {cls.id for cls in model.classes}
+    extra_specs = [
+        ClassSpec(
+            id=int(cid),
+            name=f"Class {cid}",
+            color=resolve_palette_color("default", int(cid)),
+        )
+        for cid in sorted(
+            k for k, px in stats.class_pixels.items() if k not in known_ids and int(px) > 0
+        )
+    ]
+
+    for cls in [*model.classes, *extra_specs]:
         px = int(stats.class_pixels.get(cls.id, 0))
         pct = round((px / valid_px) * 100.0, 4) if valid_px > 0 else 0.0
         conf_sum = float(stats.class_conf_sum.get(cls.id, 0.0))
@@ -85,6 +100,11 @@ def build_report(
                 "mean_confidence": mean_conf,
             }
         )
+
+    merged_warnings = list(warnings_list)
+    for w in getattr(stats, "warnings", []):
+        if w not in merged_warnings:
+            merged_warnings.append(w)
 
     total_m2 = pdict["total_area_m2"]
     computed_valid_m2 = round(sum(stats.class_area_m2.values()), 2) if has_area else None
@@ -159,7 +179,7 @@ def build_report(
             "dominant_class": dominant_name,
             "classes": class_rows,
         },
-        "warnings": warnings_list,
+        "warnings": merged_warnings,
         "output_files": {k: str(v) for k, v in output_files.items() if v is not None},
     }
 
@@ -210,71 +230,139 @@ def export_vector_geojson(
     classes: list[ClassSpec],
     output_path: str | Path,
     min_area_pixels: int = 4,
+    *,
+    simplify_tolerance: float = 0.0,
+    batch_size: int = 2048,
+    chunk_max_pixels: int = 16_000_000,
 ) -> int:
     """Polygonize classified LULC raster into RFC 7946 GeoJSON and return feature count."""
+    if simplify_tolerance < 0.0:
+        raise ValueError(f"simplify_tolerance must be >= 0, got {simplify_tolerance}")
+
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     cls_map = {c.id: c for c in classes}
 
-    features: list[dict[str, Any]] = []
+    feature_count = 0
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NotGeoreferencedWarning)
         with rasterio.open(lulc_tif_path) as src:
-            band = src.read(1)
-            mask = band != NODATA_VALUE
             is_georef = src.crs is not None
             tr = src.transform
             pixel_area_native = abs(float(tr.a * tr.e - tr.b * tr.d)) if is_georef else 1.0
             if pixel_area_native <= 0:
                 pixel_area_native = 1.0
 
+            already_wgs84 = bool(is_georef and src.crs.to_epsg() == 4326)
             transformer = (
                 Transformer.from_crs(src.crs.to_wkt(), "EPSG:4326", always_xy=True)
-                if is_georef
+                if (is_georef and not already_wgs84)
                 else None
             )
+            bbox_wgs84: list[float] | None = None
+            if is_georef:
+                wgs_b = transform_bounds(src.crs, "EPSG:4326", *src.bounds, densify_pts=21)
+                bbox_wgs84 = [round(float(v), 7) for v in wgs_b]
 
-            for geom_dict, val in shapes(band, mask=mask, transform=tr):
-                cid = int(val)
-                if cid == NODATA_VALUE:
-                    continue
-                geom = shape(geom_dict)
-                if geom.is_empty:
-                    continue
-                est_pixels = geom.area / pixel_area_native
-                if est_pixels < min_area_pixels:
-                    continue
+            # ponytail: stream 4096x4096 windows above 16M px to bound memory;
+            # large polygons crossing a 4096px boundary split along the window edge.
+            if (src.width * src.height) <= chunk_max_pixels:
+                windows = [Window(0, 0, src.width, src.height)]
+            else:
+                step = 4096
+                windows = [
+                    Window(col_off, row_off, min(step, src.width - col_off), min(step, src.height - row_off))
+                    for row_off in range(0, src.height, step)
+                    for col_off in range(0, src.width, step)
+                ]
 
+            def _flush_batch(
+                batch: list[tuple[int, float, Any]],
+                fh: Any,
+                wrote_any: bool,
+            ) -> tuple[int, bool]:
+                if not batch:
+                    return 0, wrote_any
+                geoms = [item[2] for item in batch]
                 if transformer is not None:
-                    out_geom = shapely_transform(transformer.transform, geom)
-                    area_m2 = abs(float(_WGS84_GEOD.geometry_area_perimeter(out_geom)[0]))
-                    area_ha = round(area_m2 / 10_000.0, 4)
-                    area_m2 = round(area_m2, 2)
+                    out_geoms = shapely.transform(
+                        geoms,
+                        lambda coords: np.column_stack(transformer.transform(coords[:, 0], coords[:, 1])),
+                    )
                 else:
-                    out_geom = geom
-                    area_m2 = None
-                    area_ha = None
+                    out_geoms = geoms
 
-                cls = cls_map.get(cid)
-                props: dict[str, Any] = {
-                    "class_id": cid,
-                    "class_name": cls.name if cls else f"class_{cid}",
-                    "hex_color": cls.hex if cls else "#808080",
-                    "approx_pixels": round(est_pixels, 1),
-                    "area_m2": area_m2,
-                    "area_ha": area_ha,
-                }
-                features.append(
-                    {
-                        "type": "Feature",
-                        "geometry": mapping(out_geom),
-                        "properties": props,
+                written = 0
+                for (cid, est_pixels, _), out_geom in zip(batch, out_geoms):
+                    if simplify_tolerance > 0.0:
+                        out_geom = out_geom.simplify(simplify_tolerance, preserve_topology=True)
+                    if out_geom.is_empty:
+                        continue
+                    if is_georef:
+                        area_m2 = abs(float(_WGS84_GEOD.geometry_area_perimeter(out_geom)[0]))
+                        area_ha = round(area_m2 / 10_000.0, 4)
+                        area_m2 = round(area_m2, 2)
+                    else:
+                        area_m2 = None
+                        area_ha = None
+
+                    cls = cls_map.get(cid)
+                    props: dict[str, Any] = {
+                        "class_id": cid,
+                        "class_name": cls.name if cls else f"class_{cid}",
+                        "hex_color": cls.hex if cls else "#808080",
+                        "approx_pixels": round(est_pixels, 1),
+                        "area_m2": area_m2,
+                        "area_ha": area_ha,
                     }
-                )
+                    feat_json = json.dumps(
+                        {
+                            "type": "Feature",
+                            "geometry": mapping(out_geom),
+                            "properties": props,
+                        }
+                    )
+                    fh.write(",\n" if wrote_any else "\n")
+                    fh.write(feat_json)
+                    wrote_any = True
+                    written += 1
+                batch.clear()
+                return written, wrote_any
 
-    fc = {"type": "FeatureCollection", "features": features}
-    out.write_text(json.dumps(fc), encoding="utf-8")
-    return len(features)
+            with out.open("w", encoding="utf-8") as fh:
+                if bbox_wgs84 is not None:
+                    fh.write(f'{{"type": "FeatureCollection", "bbox": {json.dumps(bbox_wgs84)}, "features": [')
+                else:
+                    fh.write('{"type": "FeatureCollection", "features": [')
+
+                wrote_any = False
+                batch: list[tuple[int, float, Any]] = []
+                for win in windows:
+                    band = src.read(1, window=win)
+                    mask = band != NODATA_VALUE
+                    if not np.any(mask):
+                        continue
+                    win_tr = src.window_transform(win)
+                    for geom_dict, val in shapes(band, mask=mask, transform=win_tr):
+                        cid = int(val)
+                        if cid == NODATA_VALUE:
+                            continue
+                        geom = shape(geom_dict)
+                        if geom.is_empty:
+                            continue
+                        est_pixels = geom.area / pixel_area_native
+                        if est_pixels < min_area_pixels:
+                            continue
+                        batch.append((cid, est_pixels, geom))
+                        if len(batch) >= batch_size:
+                            added, wrote_any = _flush_batch(batch, fh, wrote_any)
+                            feature_count += added
+
+                added, wrote_any = _flush_batch(batch, fh, wrote_any)
+                feature_count += added
+                fh.write("\n]}\n" if wrote_any else "]}\n")
+
+    return feature_count
 
 
 def render_preview_png(

@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import configparser
+import importlib.metadata
 import json
+import os
+import platform
 import shlex
+import sys
 import warnings
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib  # type: ignore[no-redef]
+
 import rasterio
 import typer
+from click.core import ParameterSource
 from rasterio.errors import NotGeoreferencedWarning
 from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
@@ -39,6 +50,7 @@ from lulckit.cartography import (
     write_qgis_qml_style,
     write_sld_style,
 )
+from lulckit.diff import compute_lulc_diff, render_rich_diff_summary
 from lulckit.geo import compute_spectral_indices
 from lulckit.inspect import TiffProfile, inspect_tiff
 from lulckit.models.router import UnsupportedRasterError, list_models, resolve_device, select_model
@@ -52,6 +64,7 @@ from lulckit.outputs import (
     write_json_report,
 )
 from lulckit.tiling import run_tiled_inference
+from lulckit.zonal import compute_zonal_stats, render_rich_zonal_summary
 
 
 app = typer.Typer(
@@ -186,6 +199,7 @@ def _execute_map(
     save_confidence: bool = False,
     vector: bool = False,
     min_area_pixels: int = 4,
+    simplify_tolerance: float = 0.0,
     tta: bool = False,
     sieve_size: int = 0,
     export_qml: bool = False,
@@ -274,6 +288,7 @@ def _execute_map(
             classes=lulc_model.classes,
             output_path=geojson_path,
             min_area_pixels=min_area_pixels,
+            simplify_tolerance=simplify_tolerance,
         )
 
     preview_key = "preview_png" if map_format == "png" else f"preview_{map_format}"
@@ -375,10 +390,26 @@ def _execute_map(
 
 @app.callback(invoke_without_command=True)
 def main_callback(
-    version: bool = typer.Option(False, "--version", "-V", help="Show version and exit.", is_eager=True),
+    version: bool = typer.Option(False, "--version", "-V", help="Show version and exit."),
+    json_out: bool = typer.Option(False, "--json", help="Print version and runtime info as JSON (with --version)."),
 ) -> None:
     if version:
-        console.print(f"lulckit {__version__}")
+        if json_out:
+            typer.echo(
+                json.dumps(
+                    {
+                        "name": "lulckit",
+                        "version": __version__,
+                        "python": platform.python_version(),
+                        "platform": platform.platform(),
+                        "rasterio": getattr(rasterio, "__version__", None),
+                        "gdal": getattr(rasterio, "__gdal_version__", None),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            console.print(f"lulckit {__version__}")
         raise typer.Exit()
 
 
@@ -410,7 +441,7 @@ def bands_cmd(
     composite: Optional[str] = typer.Option(None, "--composite", help="Export/preview preset composite (true-color, false-color-nir, agriculture, swir)."),
     rgb_bands: Optional[str] = typer.Option(None, "--rgb-bands", help="Export/preview custom 3-band RGB combination (e.g. 4,3,2)."),
     band: Optional[int] = typer.Option(None, "--band", help="Extract or visualize a single 1-based band."),
-    index: Optional[str] = typer.Option(None, "--index", help="Compute spectral index (ndvi, ndwi, ndbi, savi, evi)."),
+    index: Optional[str] = typer.Option(None, "--index", help="Compute spectral index (ndvi, ndwi, mndwi, ndbi, savi, evi, nbr)."),
     palette: Optional[str] = typer.Option(None, "--palette", help="Matplotlib colormap for --band or --index (e.g. viridis, RdYlGn, gray)."),
     output: Optional[Path] = typer.Option(None, "-o", "--output", help="Output path (.tif for raster, .png/.pdf/.svg for print map)."),
     preview_out: Optional[Path] = typer.Option(None, "--preview-out", help="Optional print map output when -o is a .tif."),
@@ -418,6 +449,7 @@ def bands_cmd(
     page_size: str = typer.Option("a4", "--page-size", help="Print page size: auto, a4, a5, a3, letter, legal, or square."),
     orientation: str = typer.Option("auto", "--orientation", help="Page orientation: auto, portrait, or landscape."),
     arrow_style: str = typer.Option("compass", "--arrow-style", help="North arrow style: compass, classic, fancy, minimal, or none."),
+    arrow_pos: str = typer.Option("top-right", "--arrow-pos", help="North arrow position: top-right, top-left, bottom-right, bottom-left."),
     scalebar_style: str = typer.Option("arcgis", "--scalebar-style", help="Scale bar style: arcgis, alternating, simple, or none."),
     grid: bool = typer.Option(True, "--grid/--no-grid", help="Show X/Y numerical coordinate axes and gridlines."),
     dpi: int = typer.Option(300, "--dpi", help="Export resolution DPI for map graphic."),
@@ -532,6 +564,7 @@ def bands_cmd(
                 page_size=page_size,
                 orientation=orientation,
                 arrow_style=arrow_style,
+                arrow_pos=arrow_pos,
                 scalebar_style=scalebar_style,
                 show_grid=grid,
                 dpi=dpi,
@@ -579,6 +612,7 @@ def bands_cmd(
             page_size=page_size,
             orientation=orientation,
             arrow_style=arrow_style,
+            arrow_pos=arrow_pos,
             scalebar_style=scalebar_style,
             show_grid=grid,
             dpi=dpi,
@@ -691,8 +725,100 @@ def styles_cmd(
         console.print(t)
 
 
+def _load_recipe_config(config_path: Path) -> dict[str, Any]:
+    """Load a TOML or YAML styling/layout recipe for `lulc map`."""
+    suffix = config_path.suffix.lower()
+    raw_text = config_path.read_text(encoding="utf-8")
+    if suffix == ".toml":
+        data = tomllib.loads(raw_text)
+    elif suffix in (".yaml", ".yml"):
+        try:
+            import yaml
+        except ImportError as exc:
+            raise typer.BadParameter(
+                "YAML config recipes require PyYAML (`pip install pyyaml`). Alternatively use a `.toml` recipe."
+            ) from exc
+        data = yaml.safe_load(raw_text) or {}
+    else:
+        raise typer.BadParameter(f"Unsupported config format {suffix!r}; expected .toml, .yaml, or .yml.")
+
+    if not isinstance(data, dict):
+        raise typer.BadParameter(f"Config recipe {config_path} must contain a mapping/table at top level.")
+
+    merged: dict[str, Any] = {}
+    for k, v in data.items():
+        if k in ("map", "lulc") and isinstance(v, dict):
+            merged.update(v)
+        else:
+            merged[str(k).replace("-", "_")] = v
+    return {str(k).replace("-", "_"): v for k, v in merged.items()}
+
+
+def _toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return repr(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(v) for v in val) + "]"
+    return json.dumps(str(val))
+
+
+def _dump_toml_recipe(data: dict[str, Any]) -> str:
+    lines: list[str] = ["# LULCkit reproducible map recipe"]
+    tables: list[tuple[str, dict[str, Any]]] = []
+    for key, val in data.items():
+        if val is None:
+            continue
+        if isinstance(val, dict):
+            tables.append((key, val))
+        else:
+            lines.append(f"{key} = {_toml_value(val)}")
+    for tbl_name, tbl in tables:
+        lines.append("")
+        lines.append(f"[{tbl_name}]")
+        for sub_k, sub_v in tbl.items():
+            lines.append(f'"{sub_k}" = {_toml_value(sub_v)}')
+    return "\n".join(lines) + "\n"
+
+
+def _coerce_recipe_labels(raw: Any) -> dict[int, str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return {int(k): str(v) for k, v in raw.items()}
+    if isinstance(raw, str):
+        return _parse_class_labels(raw)
+    raise typer.BadParameter(f"Invalid class_labels in config recipe: {raw!r}")
+
+
+def _coerce_recipe_colors(raw: Any) -> dict[int, tuple[int, int, int]] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        pairs = ",".join(f"{int(k)}:{str(v)}" for k, v in raw.items())
+        return _parse_class_colors(pairs)
+    if isinstance(raw, str):
+        return _parse_class_colors(raw)
+    raise typer.BadParameter(f"Invalid class_colors in config recipe: {raw!r}")
+
+
+def _coerce_recipe_bands(raw: Any, expected: int, flag_name: str) -> list[int] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        vals = [int(v) for v in raw]
+        if len(vals) != expected:
+            raise typer.BadParameter(f"{flag_name} requires {expected} band indices, got {len(vals)}")
+        return vals
+    if isinstance(raw, str):
+        return _parse_band_list(raw, expected, flag_name)
+    raise typer.BadParameter(f"Invalid {flag_name} in config recipe: {raw!r}")
+
+
 @app.command("map")
 def map_cmd(
+    ctx: typer.Context,
     tiff_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True, help="Input TIFF or GeoTIFF."),
     output_dir: Path = typer.Option(Path("./lulc_out"), "-o", "--output-dir", help="Directory for output files.", rich_help_panel="Outputs & Export"),
     name: Optional[str] = typer.Option(None, "--name", help="Output filename prefix (defaults to input stem).", rich_help_panel="Outputs & Export"),
@@ -701,6 +827,7 @@ def map_cmd(
     html: bool = typer.Option(False, "--html", help="Export GeoLibre-inspired interactive MapLibre GL JS HTML map.", rich_help_panel="Outputs & Export"),
     vector: bool = typer.Option(False, "--vector", help="Export polygonized LULC GeoJSON.", rich_help_panel="Outputs & Export"),
     min_area_pixels: int = typer.Option(4, "--min-area-pixels", help="Minimum polygon size in pixels for --vector.", rich_help_panel="Outputs & Export"),
+    simplify: float = typer.Option(0.0, "--simplify", help="Geometry simplification tolerance (WGS84 degrees, or pixels if unreferenced) for lightweight --vector GeoJSON.", rich_help_panel="Outputs & Export"),
     save_confidence: bool = typer.Option(False, "--save-confidence", help="Write uint8 0-100% confidence GeoTIFF.", rich_help_panel="Outputs & Export"),
     qml: bool = typer.Option(False, "--qml", help="Export QGIS layer style (.qml).", rich_help_panel="Outputs & Export"),
     sld: bool = typer.Option(False, "--sld", help="Export OGC Styled Layer Descriptor (.sld).", rich_help_panel="Outputs & Export"),
@@ -718,7 +845,8 @@ def map_cmd(
     palette: str = typer.Option("default", "--palette", help="Color palette (16 GIS palettes e.g. default, arcgis-crop, esa-worldcover, esri-lulc, dynamic-world, nlcd, corine, or Matplotlib cmap).", rich_help_panel="Bands & Styling"),
     class_labels: Optional[str] = typer.Option(None, "--class-labels", help="Class labels as id:Label (e.g. '0:Non Boro,1:Early,2:Late').", rich_help_panel="Bands & Styling"),
     class_colors: Optional[str] = typer.Option(None, "--class-colors", help="Class colors as id:#RRGGBB (e.g. '0:#FFFFFF,1:#38A800').", rich_help_panel="Bands & Styling"),
-    nodata_value: Optional[int] = typer.Option(None, "--nodata-value", help="Integer value in categorical input to mask as nodata.", rich_help_panel="Bands & Styling"),
+    nodata_value: Optional[int] = typer.Option(None, "--nodata-value", help="Integer value in input bands to mask as nodata.", rich_help_panel="Bands & Styling"),
+    config: Optional[Path] = typer.Option(None, "--config", exists=True, dir_okay=False, readable=True, help="TOML or YAML styling/layout recipe (explicit CLI flags override).", rich_help_panel="Bands & Styling"),
     title: Optional[str] = typer.Option(None, "--title", help="Map title rendered inside print layout.", rich_help_panel="Cartography & Page Layout"),
     layout: str = typer.Option("auto", "--layout", help="Map layout: auto, print, or side-by-side.", rich_help_panel="Cartography & Page Layout"),
     page_size: str = typer.Option("a4", "--page-size", help="Print page size: auto, a4, a5, a3, letter, legal, or square.", rich_help_panel="Cartography & Page Layout"),
@@ -734,11 +862,72 @@ def map_cmd(
     dpi: int = typer.Option(300, "--dpi", help="Export resolution DPI for map graphic.", rich_help_panel="Cartography & Page Layout"),
 ) -> None:
     """Classify or style any TIFF/GeoTIFF into a GIS-ready LULC map and metadata bundle."""
+    recipe: dict[str, Any] = _load_recipe_config(config) if config is not None else {}
+
+    def _pick(param_name: str, cli_val: Any) -> Any:
+        if param_name in recipe and ctx.get_parameter_source(param_name) != ParameterSource.COMMANDLINE:
+            return recipe[param_name]
+        return cli_val
+
+    name = _pick("name", name)
+    map_format = str(_pick("map_format", map_format))
+    preview = bool(_pick("preview", preview))
+    html = bool(_pick("html", html))
+    vector = bool(_pick("vector", vector))
+    min_area_pixels = int(_pick("min_area_pixels", min_area_pixels))
+    simplify = float(_pick("simplify", simplify))
+    save_confidence = bool(_pick("save_confidence", save_confidence))
+    qml = bool(_pick("qml", qml))
+    sld = bool(_pick("sld", sld))
+    model = str(_pick("model", model))
+    hf_model = _pick("hf_model", hf_model)
+    device = str(_pick("device", device))
+    tile_size = int(_pick("tile_size", tile_size))
+    overlap = int(_pick("overlap", overlap))
+    batch_size = int(_pick("batch_size", batch_size))
+    tta = bool(_pick("tta", tta))
+    sieve_size = int(_pick("sieve_size", sieve_size))
+    composite = _pick("composite", composite)
+    palette = str(_pick("palette", palette))
+    nodata_value = _pick("nodata_value", nodata_value)
+    if nodata_value is not None:
+        nodata_value = int(nodata_value)
+    title = _pick("title", title)
+    layout = str(_pick("layout", layout))
+    page_size = str(_pick("page_size", page_size))
+    orientation = str(_pick("orientation", orientation))
+    arrow_style = str(_pick("arrow_style", arrow_style))
+    arrow_pos = str(_pick("arrow_pos", arrow_pos))
+    scalebar_style = str(_pick("scalebar_style", scalebar_style))
+    legend_pos = str(_pick("legend_pos", legend_pos))
+    legend_areas = bool(_pick("legend_areas", legend_areas))
+    grid = bool(_pick("grid", grid))
+    boundary_raw = _pick("boundary", boundary)
+    boundary = Path(boundary_raw) if isinstance(boundary_raw, str) else boundary_raw
+    boundary_label = _pick("boundary_label", boundary_label)
+    dpi = int(_pick("dpi", dpi))
+
     fmt, lay, ps, ori = _validate_map_options(map_format, layout, page_size, orientation, arrow_style, scalebar_style)
-    rgb_list = _parse_band_list(rgb_bands, 3, "--rgb-bands")
-    s2_list = _parse_band_list(s2_bands, 9, "--s2-bands")
-    labels_map = _parse_class_labels(class_labels)
-    colors_map = _parse_class_colors(class_colors)
+    rgb_list = (
+        _parse_band_list(rgb_bands, 3, "--rgb-bands")
+        if ctx.get_parameter_source("rgb_bands") == ParameterSource.COMMANDLINE
+        else _coerce_recipe_bands(recipe.get("rgb_bands"), 3, "--rgb-bands")
+    )
+    s2_list = (
+        _parse_band_list(s2_bands, 9, "--s2-bands")
+        if ctx.get_parameter_source("s2_bands") == ParameterSource.COMMANDLINE
+        else _coerce_recipe_bands(recipe.get("s2_bands"), 9, "--s2-bands")
+    )
+    labels_map = (
+        _parse_class_labels(class_labels)
+        if ctx.get_parameter_source("class_labels") == ParameterSource.COMMANDLINE
+        else _coerce_recipe_labels(recipe.get("class_labels"))
+    )
+    colors_map = (
+        _parse_class_colors(class_colors)
+        if ctx.get_parameter_source("class_colors") == ParameterSource.COMMANDLINE
+        else _coerce_recipe_colors(recipe.get("class_colors"))
+    )
 
     try:
         _execute_map(
@@ -776,6 +965,7 @@ def map_cmd(
             save_confidence=save_confidence,
             vector=vector,
             min_area_pixels=min_area_pixels,
+            simplify_tolerance=simplify,
             tta=tta,
             sieve_size=sieve_size,
             export_qml=qml,
@@ -795,18 +985,29 @@ def batch_cmd(
     pattern: Optional[str] = typer.Option(None, "--pattern", help="Filename glob pattern (defaults to *.tif and *.tiff)."),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Search subdirectories recursively."),
     model: str = typer.Option("auto", "--model", "-m", help="Model: auto, rgb-oem, rgb-fast, s2-dw, or categorical."),
+    tta: bool = typer.Option(False, "--tta", help="Enable 4-way flip Test-Time Augmentation for sharper ML boundaries."),
+    sieve_size: int = typer.Option(0, "--sieve-size", help="Remove isolated speckle regions smaller than N pixels (0 disables)."),
+    rgb_bands: Optional[str] = typer.Option(None, "--rgb-bands", help="1-based R,G,B bands (e.g. 1,2,3 or 4,3,2)."),
+    s2_bands: Optional[str] = typer.Option(None, "--s2-bands", help="1-based 9 Sentinel-2 bands (B2,B3,B4,B5,B6,B7,B8,B11,B12)."),
+    nodata_value: Optional[int] = typer.Option(None, "--nodata-value", help="Integer value in input bands to mask as nodata."),
     palette: str = typer.Option("default", "--palette", help="Color palette or Matplotlib colormap."),
     page_size: str = typer.Option("a4", "--page-size", help="Print page size: auto, a4, a5, a3, letter, legal, or square."),
     orientation: str = typer.Option("auto", "--orientation", help="Page orientation: auto, portrait, or landscape."),
     arrow_style: str = typer.Option("compass", "--arrow-style", help="North arrow style: compass, classic, fancy, minimal, or none."),
     scalebar_style: str = typer.Option("arcgis", "--scalebar-style", help="Scale bar style: arcgis, alternating, simple, or none."),
     map_format: str = typer.Option("png", "--map-format", help="Graphic export format: png, pdf, or svg."),
+    dpi: int = typer.Option(300, "--dpi", help="Export resolution DPI for map graphic."),
     html: bool = typer.Option(False, "--html", help="Export interactive MapLibre HTML map per raster."),
     vector: bool = typer.Option(False, "--vector", help="Export polygonized GeoJSON per raster."),
+    save_confidence: bool = typer.Option(False, "--save-confidence", help="Write uint8 0-100% confidence GeoTIFF."),
+    qml: bool = typer.Option(False, "--qml", help="Export QGIS layer style (.qml)."),
+    sld: bool = typer.Option(False, "--sld", help="Export OGC Styled Layer Descriptor (.sld)."),
     continue_on_error: bool = typer.Option(True, "--continue-on-error/--fail-fast", help="Continue processing remaining files on error."),
 ) -> None:
     """Process a folder of TIFF/GeoTIFF files in one batch and print a summary table."""
     fmt, lay, ps, ori = _validate_map_options(map_format, "auto", page_size, orientation, arrow_style, scalebar_style)
+    rgb_list = _parse_band_list(rgb_bands, 3, "--rgb-bands")
+    s2_list = _parse_band_list(s2_bands, 9, "--s2-bands")
 
     globs = [pattern] if pattern else ["*.tif", "*.tiff"]
     seen: dict[Path, None] = {}
@@ -831,15 +1032,24 @@ def batch_cmd(
                 tif,
                 output_dir=sub_out,
                 model=model,
+                rgb_list=rgb_list,
+                s2_list=s2_list,
                 palette=palette,
+                nodata_value=nodata_value,
                 arrow_style=arrow_style,
                 scalebar_style=scalebar_style,
                 layout=lay,
                 page_size=ps,
                 orientation=ori,
                 map_format=fmt,
+                dpi=dpi,
                 html=html,
+                save_confidence=save_confidence,
                 vector=vector,
+                tta=tta,
+                sieve_size=sieve_size,
+                export_qml=qml,
+                export_sld=sld,
                 print_summary=False,
             )
             area_ha = rep["geospatial"]["valid_area_ha"]
@@ -908,7 +1118,7 @@ def wizard_cmd(
         "Model (auto, rgb-oem, rgb-fast, s2-dw, categorical)",
         default=default_model,
         console=wiz_console,
-    ).strip()
+    ).strip().lower()
 
     rgb_raw: str | None = None
     s2_raw: str | None = None
@@ -981,3 +1191,289 @@ def wizard_cmd(
     except (UnsupportedRasterError, ValueError) as exc:
         err_console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=2) from exc
+
+    try:
+        save_recipe = Confirm.ask("Save this configuration as a reusable .toml recipe?", default=False, console=wiz_console)
+    except EOFError:
+        save_recipe = False
+    if save_recipe:
+        default_recipe = str(Path(chosen_out) / f"{tiff_path.stem}_recipe.toml")
+        try:
+            recipe_target = Prompt.ask("Recipe file path (.toml)", default=default_recipe, console=wiz_console).strip()
+        except EOFError:
+            recipe_target = default_recipe
+        recipe_path = Path(recipe_target)
+        recipe_path.parent.mkdir(parents=True, exist_ok=True)
+        recipe_data: dict[str, Any] = {
+            "model": chosen_model,
+            "palette": chosen_palette,
+            "title": chosen_title,
+            "page_size": ps,
+            "orientation": ori,
+            "arrow_style": chosen_arrow,
+            "scalebar_style": chosen_sb,
+            "html": chosen_html,
+            "map_format": fmt,
+        }
+        if rgb_list is not None:
+            recipe_data["rgb_bands"] = rgb_list
+        if s2_list is not None:
+            recipe_data["s2_bands"] = s2_list
+        recipe_path.write_text(_dump_toml_recipe(recipe_data), encoding="utf-8")
+        wiz_console.print(f"Saved recipe -> [cyan]{recipe_path}[/cyan]")
+        wiz_console.print(f"Reuse with: [dim]lulc map {shlex.quote(str(tiff_path))} --config {shlex.quote(str(recipe_path))}[/dim]")
+
+
+def _pkg_version(dist_name: str) -> str | None:
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _dir_writable(path: Path) -> bool:
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return os.access(probe, os.W_OK)
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.is_dir():
+        return 0
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def _qgis_default_plugin_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / "QGIS" / "QGIS3" / "profiles" / "default" / "python" / "plugins" / "lulckit_qgis"
+
+
+def _rustgis_installed_plugin_dir() -> Path | None:
+    candidates = [Path.home() / ".rustgis" / "plugins" / "lulckit"]
+    if os.name == "nt":
+        candidates.append(Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "RustGIS" / "plugins" / "lulckit")
+    elif sys.platform == "darwin":
+        candidates.append(Path.home() / "Library" / "Application Support" / "RustGIS" / "plugins" / "lulckit")
+    else:
+        candidates.append(Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "RustGIS" / "plugins" / "lulckit")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _collect_doctor_info() -> dict[str, Any]:
+    import pyproj
+
+    deps: dict[str, str | None] = {
+        "lulckit": __version__,
+        "python": platform.python_version(),
+        "rasterio": getattr(rasterio, "__version__", None) or _pkg_version("rasterio"),
+        "gdal": getattr(rasterio, "__gdal_version__", None),
+        "pyproj": getattr(pyproj, "__version__", None) or _pkg_version("pyproj"),
+        "proj": getattr(pyproj, "proj_version_str", None),
+        "shapely": _pkg_version("shapely"),
+        "numpy": _pkg_version("numpy"),
+        "torch": _pkg_version("torch"),
+        "transformers": _pkg_version("transformers"),
+    }
+
+    accel: dict[str, Any] = {
+        "device": "unavailable",
+        "cuda_available": False,
+        "cuda_device_name": None,
+        "mps_available": False,
+    }
+    try:
+        import torch
+
+        cuda_ok = bool(torch.cuda.is_available())
+        mps_ok = bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+        accel = {
+            "device": "cuda" if cuda_ok else ("mps" if mps_ok else "cpu"),
+            "cuda_available": cuda_ok,
+            "cuda_device_name": torch.cuda.get_device_name(0) if cuda_ok else None,
+            "mps_available": mps_ok,
+        }
+    except ImportError:
+        pass
+
+    cache_dir = Path.home() / ".cache" / "lulckit"
+    models = [{"name": m["name"], "cached": bool(m["cached"])} for m in list_models()]
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    qgis_meta_path = repo_root / "qgis_plugin" / "lulckit_qgis" / "metadata.txt"
+    qgis_bundled_ver: str | None = None
+    if qgis_meta_path.is_file():
+        cfg = configparser.ConfigParser()
+        cfg.read(qgis_meta_path, encoding="utf-8")
+        if cfg.has_section("general") and cfg.has_option("general", "version"):
+            qgis_bundled_ver = cfg["general"]["version"].strip()
+    qgis_installed_dir = _qgis_default_plugin_dir()
+
+    rustgis_manifest_path = repo_root / "rustgis_plugin" / "plugin.json"
+    rustgis_bundled_ver: str | None = None
+    if rustgis_manifest_path.is_file():
+        try:
+            rustgis_bundled_ver = str(json.loads(rustgis_manifest_path.read_text(encoding="utf-8")).get("version") or "")
+        except Exception:
+            rustgis_bundled_ver = None
+    rustgis_installed_dir = _rustgis_installed_plugin_dir()
+
+    return {
+        "version": __version__,
+        "executable": sys.executable,
+        "platform": platform.platform(),
+        "dependencies": deps,
+        "accelerator": accel,
+        "cache": {
+            "path": str(cache_dir),
+            "exists": cache_dir.is_dir(),
+            "writable": _dir_writable(cache_dir),
+            "size_bytes": _dir_size_bytes(cache_dir),
+            "models": models,
+        },
+        "plugins": {
+            "qgis_plugin": {
+                "installed": qgis_installed_dir.is_dir(),
+                "installed_path": str(qgis_installed_dir),
+                "bundled_available": qgis_meta_path.is_file(),
+                "bundled_version": qgis_bundled_ver,
+            },
+            "rustgis_plugin": {
+                "installed": rustgis_installed_dir is not None,
+                "installed_path": str(rustgis_installed_dir) if rustgis_installed_dir else None,
+                "bundled_available": rustgis_manifest_path.is_file(),
+                "bundled_version": rustgis_bundled_ver,
+            },
+        },
+    }
+
+
+@app.command("doctor")
+def doctor_cmd(
+    json_out: bool = typer.Option(False, "--json", help="Print diagnostic report as JSON."),
+) -> None:
+    """Inspect environment versions, GPU/MPS acceleration, model cache, and desktop plugin status."""
+    info = _collect_doctor_info()
+    if json_out:
+        typer.echo(json.dumps(info, indent=2))
+        return
+
+    env_table = Table(title="LULCkit Environment & Dependencies")
+    env_table.add_column("Component", style="bold cyan")
+    env_table.add_column("Value")
+    env_table.add_row("Python Executable", info["executable"])
+    env_table.add_row("Platform", info["platform"])
+    for key, val in info["dependencies"].items():
+        env_table.add_row(key, str(val or "not installed"))
+    console.print(env_table)
+
+    acc = info["accelerator"]
+    cache = info["cache"]
+    plugs = info["plugins"]
+    sys_table = Table(title="Accelerator, Cache & Desktop Plugins")
+    sys_table.add_column("Item", style="bold cyan")
+    sys_table.add_column("Status")
+    cuda_note = f" ({acc['cuda_device_name']})" if acc["cuda_device_name"] else ""
+    sys_table.add_row("Compute Device", f"{acc['device']}{cuda_note}")
+    cached_names = ", ".join(m["name"] for m in cache["models"] if m["cached"]) or "none"
+    sys_table.add_row(
+        "Model Cache",
+        f"{cache['path']} (exists={cache['exists']}, writable={cache['writable']}, cached=[{cached_names}])",
+    )
+    qgis_info = plugs["qgis_plugin"]
+    sys_table.add_row(
+        "QGIS Plugin",
+        f"installed={qgis_info['installed']} | bundled={qgis_info['bundled_version'] or 'no'}",
+    )
+    rg_info = plugs["rustgis_plugin"]
+    sys_table.add_row(
+        "RustGIS Plugin",
+        f"installed={rg_info['installed']} | bundled={rg_info['bundled_version'] or 'no'}",
+    )
+    console.print(sys_table)
+
+
+@app.command("diff")
+def diff_cmd(
+    before_tif: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True, help="Earlier classified GeoTIFF."),
+    after_tif: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True, help="Later classified GeoTIFF."),
+    output_dir: Path = typer.Option(Path("./lulc_diff_out"), "-o", "--output-dir", help="Output directory for change GeoTIFF, CSV matrix, and JSON report."),
+    name: Optional[str] = typer.Option(None, "--name", help="Output filename prefix."),
+    class_labels: Optional[str] = typer.Option(None, "--class-labels", help="Class labels as id:Label (e.g. '1:Forest,2:Cropland')."),
+    title: Optional[str] = typer.Option(None, "--title", help="Map title for change preview."),
+    page_size: str = typer.Option("a4", "--page-size", help="Print page size: auto, a4, a5, a3, letter, legal, or square."),
+    orientation: str = typer.Option("auto", "--orientation", help="Page orientation: auto, portrait, or landscape."),
+    arrow_style: str = typer.Option("compass", "--arrow-style", help="North arrow style: compass, classic, fancy, minimal, or none."),
+    arrow_pos: str = typer.Option("top-right", "--arrow-pos", help="North arrow position: top-right, top-left, bottom-right, bottom-left."),
+    scalebar_style: str = typer.Option("arcgis", "--scalebar-style", help="Scale bar style: arcgis, alternating, simple, or none."),
+    map_format: str = typer.Option("png", "--map-format", help="Graphic export format: png, pdf, or svg."),
+    dpi: int = typer.Option(300, "--dpi", help="Export resolution DPI for change preview."),
+    preview: bool = typer.Option(True, "--preview/--no-preview", help="Render change-map graphic."),
+    html: bool = typer.Option(False, "--html", help="Export interactive MapLibre HTML change map."),
+) -> None:
+    """Detect multi-temporal LULC transitions between two classified GeoTIFFs."""
+    fmt, _, ps, ori = _validate_map_options(map_format, "print", page_size, orientation, arrow_style, scalebar_style)
+    labels_map = _parse_class_labels(class_labels)
+    try:
+        report = compute_lulc_diff(
+            before_tif,
+            after_tif,
+            output_dir,
+            name=name,
+            class_labels=labels_map,
+            title=title,
+            page_size=ps,
+            orientation=ori,
+            arrow_style=arrow_style,
+            arrow_pos=arrow_pos,
+            scalebar_style=scalebar_style,
+            map_format=fmt,
+            dpi=dpi,
+            preview=preview,
+            html=html,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    render_rich_diff_summary(report, console)
+    for key, val in report["output_files"].items():
+        console.print(f"  {key}: [cyan]{val}[/cyan]")
+
+
+@app.command("stats")
+def stats_cmd(
+    lulc_tif: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True, help="Classified LULC GeoTIFF."),
+    zones: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True, help="Polygon zones GeoJSON."),
+    output: Path = typer.Option(Path("./lulc_out/zonal.csv"), "-o", "--output", help="Output CSV path."),
+    zone_field: Optional[str] = typer.Option(None, "--zone-field", help="GeoJSON property field for zone names (defaults to zone_<idx>)."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON summary output path."),
+    class_labels: Optional[str] = typer.Option(None, "--class-labels", help="Class labels as id:Label (e.g. '1:Forest,2:Cropland')."),
+) -> None:
+    """Compute O(1)-RAM zonal LULC statistics by polygon from a GeoJSON layer."""
+    labels_map = _parse_class_labels(class_labels)
+    try:
+        summary = compute_zonal_stats(
+            lulc_tif,
+            zones,
+            output,
+            zone_field=zone_field,
+            json_out=json_out,
+            class_labels=labels_map,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    render_rich_zonal_summary(summary, console)
+    console.print(f"\nSaved zonal CSV -> [cyan]{summary['output_files']['zonal_csv']}[/cyan]")
+    if "zonal_json" in summary["output_files"]:
+        console.print(f"Saved zonal JSON -> [cyan]{summary['output_files']['zonal_json']}[/cyan]")
