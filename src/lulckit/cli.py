@@ -20,7 +20,6 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 
 import rasterio
 import typer
-from click.core import ParameterSource
 from rasterio.errors import NotGeoreferencedWarning
 from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
@@ -816,6 +815,12 @@ def _coerce_recipe_bands(raw: Any, expected: int, flag_name: str) -> list[int] |
     raise typer.BadParameter(f"Invalid {flag_name} in config recipe: {raw!r}")
 
 
+def _from_cli(ctx: typer.Context, param_name: str) -> bool:
+    # Check enum .name so Typer 0.29+ vendored ParameterSource matches Click's ParameterSource.
+    src = ctx.get_parameter_source(param_name)
+    return getattr(src, "name", None) == "COMMANDLINE"
+
+
 @app.command("map")
 def map_cmd(
     ctx: typer.Context,
@@ -865,7 +870,7 @@ def map_cmd(
     recipe: dict[str, Any] = _load_recipe_config(config) if config is not None else {}
 
     def _pick(param_name: str, cli_val: Any) -> Any:
-        if param_name in recipe and ctx.get_parameter_source(param_name) != ParameterSource.COMMANDLINE:
+        if param_name in recipe and not _from_cli(ctx, param_name):
             return recipe[param_name]
         return cli_val
 
@@ -910,22 +915,22 @@ def map_cmd(
     fmt, lay, ps, ori = _validate_map_options(map_format, layout, page_size, orientation, arrow_style, scalebar_style)
     rgb_list = (
         _parse_band_list(rgb_bands, 3, "--rgb-bands")
-        if ctx.get_parameter_source("rgb_bands") == ParameterSource.COMMANDLINE
+        if (_from_cli(ctx, "rgb_bands") or "rgb_bands" not in recipe)
         else _coerce_recipe_bands(recipe.get("rgb_bands"), 3, "--rgb-bands")
     )
     s2_list = (
         _parse_band_list(s2_bands, 9, "--s2-bands")
-        if ctx.get_parameter_source("s2_bands") == ParameterSource.COMMANDLINE
+        if (_from_cli(ctx, "s2_bands") or "s2_bands" not in recipe)
         else _coerce_recipe_bands(recipe.get("s2_bands"), 9, "--s2-bands")
     )
     labels_map = (
         _parse_class_labels(class_labels)
-        if ctx.get_parameter_source("class_labels") == ParameterSource.COMMANDLINE
+        if (_from_cli(ctx, "class_labels") or "class_labels" not in recipe)
         else _coerce_recipe_labels(recipe.get("class_labels"))
     )
     colors_map = (
         _parse_class_colors(class_colors)
-        if ctx.get_parameter_source("class_colors") == ParameterSource.COMMANDLINE
+        if (_from_cli(ctx, "class_colors") or "class_colors" not in recipe)
         else _coerce_recipe_colors(recipe.get("class_colors"))
     )
 
